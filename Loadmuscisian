@@ -74,7 +74,11 @@ local function __iife()
 		task.wait()
 	end
 	assert(srcs.Library and srcs.ThemeManager and srcs.SaveManager, "[Aureus] couldn't get LinoriaLib")
-	Library = loadstring(srcs.Library)()
+	-- expose LinoriaLib's method tables so the gear popups can wrap them (falls back to normal dropdowns if it doesn't match)
+	local libSrc = srcs.Library
+		:gsub("BaseAddons%.__index = Funcs;", "%0 Library.__AddonFuncs = Funcs;")
+		:gsub("BaseGroupbox%.__index = Funcs;", "%0 Library.__GroupFuncs = Funcs;")
+	Library = loadstring(libSrc)()
 	ThemeManager = loadstring(srcs.ThemeManager)()
 	SaveManager = loadstring(srcs.SaveManager)()
 end __iife()
@@ -105,11 +109,12 @@ local CREAM     = Color3.fromRGB(235, 222, 194) -- used for the title letter-fad
 
 local WINDOW_TITLE = "Aureus.lua"
 
--- LinoriaLib hard-codes two layout numbers that only line up with its default 550x600 window:
---   * Slider fill max width = 232px  -> any wider window leaves empty track behind the fill and a
---     slider at 100% never reaches the end of the bar.
---   * Tab column height = 507px      -> any shorter window lets the columns hang out of the bottom.
--- So the window stays at exactly 550x600. Tall columns (Aimbot) scroll with the mouse wheel.
+-- LinoriaLib hard-codes two layout numbers that only lined up exactly with a 550x600 window:
+--   * Slider fill max width = 232px -> a wider window leaves a sliver of empty track behind the
+--     fill at 100% (cosmetic only -- sliders still work, the bar just doesn't quite kiss the edge).
+--   * Tab column height = 507px -> the gear/window-fit block below shrinks the columns to the
+--     window and they scroll with the mouse wheel instead of spilling out.
+local WINDOW_W, WINDOW_H = 560, 480
 -- Re-execute settings (saved to Aureus/reexec.json): Auto Execute, Stealth Execute, script source.
 local REEXEC_FILE = "Aureus/reexec.json"
 local Reexec = { auto = false, stealth = false,
@@ -193,7 +198,7 @@ local Window = Library:CreateWindow({
 	AutoShow = not Reexec.stealth, -- Stealth Execute starts with the menu hidden
 	TabPadding = 8,
 	MenuFadeTime = 0.2,
-	Size = UDim2.fromOffset(550, 600),
+	Size = UDim2.fromOffset(WINDOW_W, WINDOW_H),
 })
 
 local LegitbotTab = Window:AddTab("Legitbot")
@@ -205,6 +210,425 @@ local SettingsTab = Window:AddTab("Settings")
 -- Filled in by the Legitbot tab build below; Aimview's UI (built later, once AV exists) attaches
 -- to whichever of these is set, so it ends up in the "Misc" sub-tab beside Silent Aim.
 local SilentMiscSec, SilentBlockedBox
+
+----------------------------------------------------------------
+-- GEAR POPUPS + WINDOW FIT
+-- (must run before any groupbox is built: it wraps LinoriaLib's AddToggle / AddDropdown / AddKeyPicker)
+----------------------------------------------------------------
+;(function()
+	-- owner toggle id -> { key = keybind id, drops = dropdown ids, title = popup title }
+	local GEAR = {
+		trig_enabled      = { key = "trig_key",      drops = { "trig_mode", "trig_hitpart" } },
+		aim_enabled       = { key = "aim_key",       drops = { "aim_mode", "aim_method", "aim_part", "aim_aimmode" } },
+		aim_adapt         = { title = "Easing",      drops = { "aim_ease", "aim_easedir" } },
+		silent_enabled    = { key = "silent_key",    drops = { "silent_mode", "silent_hit_part" } },
+		fakemacro_enabled = { key = "fakemacro_key", drops = { "fakemacro_mode" } },
+		esp_enabled       = { key = "esp_key",       drops = { "esp_mode" } },
+		esp_boxes         = { title = "Box",         drops = { "esp_box_type" } },
+		esp_tracer        = { title = "Tracer",      drops = { "esp_tracer_origin", "esp_tracer_target" } },
+	}
+
+	----------------------------------------------------------------
+	-- window fit: tab columns were a fixed 509px tall, taller than the 480px window
+	----------------------------------------------------------------
+	if Window.Holder then
+		for _, d in ipairs(Window.Holder:GetDescendants()) do
+			if d.Name == "TabFrame" and d:IsA("Frame") then
+				if d.Parent then d.Parent.ClipsDescendants = true end
+				for _, side in ipairs(d:GetChildren()) do
+					if side:IsA("ScrollingFrame") then
+						side.Size = UDim2.new(side.Size.X.Scale, side.Size.X.Offset, 1, -12)
+						side.ScrollBarThickness = 2
+						side.ScrollBarImageColor3 = GOLD
+					end
+				end
+			end
+		end
+	end
+
+	----------------------------------------------------------------
+	-- gear popups
+	----------------------------------------------------------------
+	local GF, AF = Library.__GroupFuncs, Library.__AddonFuncs
+	if not (GF and AF) then
+		warn("[Aureus] gear popups unavailable: LinoriaLib patch didn't match, dropdowns stay as they are")
+		return
+	end
+
+	local keyOf, dropOf, DROPTEXT = {}, {}, {}
+	for _, g in pairs(GEAR) do
+		if g.key then keyOf[g.key] = true end
+		for _, d in ipairs(g.drops or {}) do dropOf[d] = true end
+	end
+
+	local function snapshot(c)
+		local s = {}
+		for _, ch in ipairs(c:GetChildren()) do s[ch] = true end
+		return s
+	end
+	local function hideNew(c, before)
+		for _, ch in ipairs(c:GetChildren()) do
+			if not before[ch] and ch:IsA("GuiObject") then ch.Visible = false end
+		end
+	end
+
+	-- dropdowns owned by a gear are still created (so saving, loading and callbacks all work) but hidden
+	local oDrop = GF.AddDropdown
+	GF.AddDropdown = function(self, Idx, Info)
+		if not dropOf[Idx] then return oDrop(self, Idx, Info) end
+		DROPTEXT[Idx] = Info.Text or Idx
+		local c = self.Container
+		local before = snapshot(c)
+		local d = oDrop(self, Idx, Info)
+		hideNew(c, before)
+		pcall(function() self:Resize() end)
+		return d
+	end
+	local oKey = AF.AddKeyPicker
+	AF.AddKeyPicker = function(self, Idx, Info)
+		if not keyOf[Idx] then return oKey(self, Idx, Info) end
+		local c = self.TextLabel
+		local before = snapshot(c)
+		local r = oKey(self, Idx, Info)
+		hideNew(c, before)
+		return r
+	end
+
+	local gears = {}
+	local popup, popOwner, popConn
+	local function closePopup()
+		if popup then Library.OpenedFrames[popup] = nil; popup:Destroy(); popup = nil end
+		if popConn then popConn:Disconnect(); popConn = nil end
+		popOwner = nil
+	end
+	local function shown(o)
+		while o and o:IsA("GuiObject") do
+			if not o.Visible then return false end
+			o = o.Parent
+		end
+		return true
+	end
+	local function valueText(o)
+		if o.Multi then
+			local t = {}
+			for _, v in ipairs(o.Values) do if o.Value[v] then t[#t + 1] = v end end
+			return #t > 0 and table.concat(t, ", ") or "--"
+		end
+		return o.Value ~= nil and tostring(o.Value) or "--"
+	end
+	local function pick(o, name)
+		if o.Multi then
+			local nt = {}
+			for k, v in pairs(o.Value) do nt[k] = v end
+			nt[name] = (not nt[name]) or nil
+			o:SetValue(nt)
+		else
+			o:SetValue(name)
+		end
+		Library:AttemptSave()
+	end
+
+	local function openPopup(icon, g)
+		closePopup()
+		popOwner = icon
+		local order = 0
+		local function nxt() order += 1; return order end
+
+		local outer = Library:Create("Frame", {
+			BackgroundColor3 = Color3.new(0, 0, 0), BorderColor3 = Color3.new(0, 0, 0),
+			Size = UDim2.fromOffset(200, 0), AutomaticSize = Enum.AutomaticSize.Y,
+			ZIndex = 60, Active = true, Parent = Library.ScreenGui,
+		})
+		local inner = Library:Create("Frame", {
+			BackgroundColor3 = Library.BackgroundColor, BorderColor3 = Library.OutlineColor,
+			BorderMode = Enum.BorderMode.Inset, Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y, ZIndex = 61, Parent = outer,
+		})
+		Library:Create("Frame", { BackgroundColor3 = Library.AccentColor, BorderSizePixel = 0,
+			Size = UDim2.new(1, 0, 0, 2), ZIndex = 63, Parent = outer })
+		Library:Create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = inner })
+		Library:Create("UIPadding", { PaddingTop = UDim.new(0, 7), PaddingBottom = UDim.new(0, 6),
+			PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), Parent = inner })
+
+		Library:CreateLabel({ Size = UDim2.new(1, 0, 0, 14), Text = g.title or "Settings", TextSize = 14,
+			TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
+
+		-- keybind first, same as the old toggle row
+		local ko = g.key and Options[g.key]
+		if ko then
+			local row = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 20),
+				LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
+			Library:CreateLabel({ Size = UDim2.new(0.5, 0, 1, 0), Text = "Keybind", TextSize = 14,
+				TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 63, Parent = row })
+			local kb = Library:Create("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0),
+				Size = UDim2.new(0.5, 0, 1, 0), BackgroundColor3 = Library.MainColor, BorderColor3 = Library.OutlineColor,
+				AutoButtonColor = false, Font = Library.Font, TextSize = 13, TextColor3 = Library.FontColor,
+				Text = "[" .. tostring(ko.Value) .. "]", ZIndex = 63, Parent = row })
+			local listening = false
+			kb.MouseButton1Click:Connect(function()
+				if listening then return end
+				listening = true
+				kb.Text = "[...]"
+				local c
+				c = UIS.InputBegan:Connect(function(i)
+					local k
+					if i.UserInputType == Enum.UserInputType.Keyboard then
+						k = (i.KeyCode == Enum.KeyCode.Escape) and "None" or i.KeyCode.Name
+					elseif i.UserInputType == Enum.UserInputType.MouseButton2 then k = "MB2"
+					elseif i.UserInputType == Enum.UserInputType.MouseButton3 then k = "MB3"
+					else return end
+					c:Disconnect()
+					listening = false
+					pcall(function() ko:SetValue({ k, ko.Mode or "Always" }) end)
+					kb.Text = "[" .. k .. "]"
+					Library:AttemptSave()
+				end)
+			end)
+		end
+
+		for _, id in ipairs(g.drops or {}) do
+			local o = Options[id]
+			if o then
+				local row = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
+				Library:Create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = row })
+				Library:CreateLabel({ Size = UDim2.new(1, 0, 0, 14), Text = DROPTEXT[id] or id, TextSize = 13,
+					TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1, ZIndex = 63, Parent = row })
+				local btn = Library:Create("TextButton", { Size = UDim2.new(1, 0, 0, 20), BackgroundColor3 = Library.MainColor,
+					BorderColor3 = Library.OutlineColor, AutoButtonColor = false, Font = Library.Font, TextSize = 13,
+					TextColor3 = Library.FontColor, TextXAlignment = Enum.TextXAlignment.Left,
+					TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 2, ZIndex = 63, Parent = row })
+				Library:Create("UIPadding", { PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), Parent = btn })
+				local count = #o.Values
+				local list = Library:Create("ScrollingFrame", { Size = UDim2.new(1, 0, 0, math.min(count, 7) * 18),
+					CanvasSize = UDim2.fromOffset(0, count * 18), ScrollBarThickness = 3,
+					ScrollBarImageColor3 = Library.AccentColor, BackgroundColor3 = Library.MainColor,
+					BorderColor3 = Library.OutlineColor, Visible = false, LayoutOrder = 3, ZIndex = 64, Parent = row })
+				Library:Create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
+				local items = {}
+				local function refresh()
+					btn.Text = valueText(o)
+					for name, b in pairs(items) do
+						local on
+						if o.Multi then on = o.Value[name] else on = (o.Value == name) end
+						b.TextColor3 = on and Library.AccentColor or Library.FontColor
+					end
+				end
+				for i, name in ipairs(o.Values) do
+					local b = Library:Create("TextButton", { Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1,
+						BorderSizePixel = 0, AutoButtonColor = false, Font = Library.Font, TextSize = 13,
+						TextXAlignment = Enum.TextXAlignment.Left, Text = name, TextColor3 = Library.FontColor,
+						LayoutOrder = i, ZIndex = 65, Parent = list })
+					Library:Create("UIPadding", { PaddingLeft = UDim.new(0, 5), Parent = b })
+					b.MouseButton1Click:Connect(function()
+						pick(o, name)
+						if not o.Multi then list.Visible = false end
+						refresh()
+					end)
+					items[name] = b
+				end
+				btn.MouseButton1Click:Connect(function() list.Visible = not list.Visible end)
+				refresh()
+			end
+		end
+
+		popup = outer
+		Library.OpenedFrames[outer] = true
+		local ap = icon.AbsolutePosition
+		local scr = Library.ScreenGui.AbsoluteSize
+		outer.Position = UDim2.fromOffset(math.clamp(ap.X + 14 - 200, 4, math.max(scr.X - 204, 4)), ap.Y + 16)
+		task.defer(function()
+			if popup ~= outer then return end
+			local h = outer.AbsoluteSize.Y
+			if ap.Y + 16 + h > scr.Y - 4 then
+				outer.Position = UDim2.fromOffset(outer.Position.X.Offset, math.max(ap.Y - h - 2, 4))
+			end
+		end)
+		popConn = UIS.InputBegan:Connect(function(i)
+			if i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+			if Library:IsMouseOverFrame(outer) or Library:IsMouseOverFrame(icon) then return end
+			closePopup()
+		end)
+	end
+
+	local function attachGear(t, g)
+		local icon = Instance.new("ImageLabel")
+		icon.BackgroundTransparency = 1
+		icon.Image = "rbxassetid://7734053495" -- lucide "settings"
+		icon.ImageColor3 = Color3.new(1, 1, 1)
+		icon.Size = UDim2.fromOffset(13, 13)
+		icon.LayoutOrder = 100
+		icon.ZIndex = 9
+		icon.Parent = t.TextLabel
+		local grad = Instance.new("UIGradient")
+		grad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, GOLD), ColorSequenceKeypoint.new(0.5, CREAM), ColorSequenceKeypoint.new(1, GOLD),
+		})
+		grad.Parent = icon
+		gears[#gears + 1] = grad
+		local hit = Instance.new("TextButton")
+		hit.BackgroundTransparency = 1
+		hit.Text = ""
+		hit.Size = UDim2.fromScale(1, 1)
+		hit.ZIndex = 10
+		hit.Parent = icon
+		hit.MouseButton1Click:Connect(function()
+			if popup and popOwner == icon then closePopup() else openPopup(icon, g) end
+		end)
+	end
+
+	local oTog = GF.AddToggle
+	GF.AddToggle = function(self, Idx, Info)
+		local t = oTog(self, Idx, Info)
+		local g = GEAR[Idx]
+		if g and t and t.TextLabel then pcall(attachGear, t, g) end
+		return t
+	end
+
+	Library:GiveSignal(RunService.RenderStepped:Connect(function()
+		local off = Vector2.new(((os.clock() * 0.35) % 2) - 1, 0)
+		for _, gr in ipairs(gears) do if gr.Parent then gr.Offset = off end end
+		if popup then
+			local holder = Window.Holder
+			if (holder and not holder.Visible) or (popOwner and not shown(popOwner)) then closePopup() end
+		end
+	end))
+end)()
+
+----------------------------------------------------------------
+-- LOGO OVERLAY: downloads the Aureus PNG once (Aureus/logo.png) and fades it in over the menu
+-- while the window is being dragged, then fades it out shortly after you let go.
+----------------------------------------------------------------
+;(function()
+	local URL = "https://raw.githubusercontent.com/AXAXAXAXAXA123/musical-train/main/Minimal%20Gold%20Aureus%20Logo%20on%20Dark%20Background.png"
+	local DIR, PATH = "Aureus", "Aureus/logo.png"
+	local function validPng(d) return type(d) == "string" and #d > 100 and d:sub(1, 4) == "\137PNG" end
+
+	-- returns path on success, or nil + reason. An existing valid file is never downloaded again.
+	local function ensureLogo()
+		if not (writefile and isfile and readfile) then return nil, "executor has no file functions" end
+		pcall(function()
+			if makefolder and isfolder and not isfolder(DIR) then makefolder(DIR) end
+		end)
+		local okE, exists = pcall(isfile, PATH)
+		if okE and exists then
+			local okR, data = pcall(readfile, PATH)
+			if okR and validPng(data) then return PATH end -- already downloaded
+			-- file exists but is corrupt/empty: fall through and fetch it again
+		end
+		local okG, data = pcall(function() return game:HttpGet(URL) end)
+		if not okG then return nil, "download failed: " .. tostring(data) end
+		if not validPng(data) then return nil, "downloaded data is not a PNG" end
+		local okW, err = pcall(writefile, PATH, data)
+		if not okW then return nil, "writefile failed: " .. tostring(err) end
+		return PATH
+	end
+
+	local holder = Window.Holder
+	if not holder then return end
+	-- Child of the window itself: it moves with it for free (no per-frame position sync), and is
+	-- fully opaque at the peak so nothing of the menu shows through.
+	local overlay = Library:Create("Frame", {
+		BackgroundColor3 = WHITE, BackgroundTransparency = 1, BorderSizePixel = 0,
+		Size = UDim2.fromScale(1, 1), Visible = false, Active = false, ZIndex = 300, Parent = holder,
+	})
+	-- a soft diagonal blend of close shades (cool charcoal -> panel -> a hint of bronze); the frame is
+	-- white so these are the real colours, not darkened by the gradient
+	local grad = Library:Create("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(38, 37, 43)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(27, 26, 31)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 35, 30)),
+		}),
+		Rotation = 125, Parent = overlay,
+	})
+	local img = Library:Create("ImageLabel", {
+		BackgroundTransparency = 1, ImageTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.46), Size = UDim2.fromScale(0.9, 0.9),
+		ScaleType = Enum.ScaleType.Fit, ZIndex = 301, Parent = overlay,
+	})
+	local scale = Instance.new("UIScale")
+	scale.Scale = 0.94
+	scale.Parent = img
+	local ready, shown, lastMove = false, false, 0
+	local EASE_IN  = TweenInfo.new(0.16, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+	local EASE_OUT = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	-- slow looping drift of the colour blend (engine-side tweens: no per-frame script work)
+	local driftA = TweenService:Create(grad, TweenInfo.new(4.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Offset = Vector2.new(0.35, 0) })
+	local driftB = TweenService:Create(grad, TweenInfo.new(7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Rotation = 165 })
+	local function driftStart()
+		grad.Offset, grad.Rotation = Vector2.new(-0.35, 0), 125
+		driftA:Play(); driftB:Play()
+	end
+	local function driftStop() driftA:Cancel(); driftB:Cancel() end
+	local EASE_SCALE = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local outTween
+
+	local function play(inst, info, props) TweenService:Create(inst, info, props):Play() end
+
+	local function idleWatch()
+		task.spawn(function()
+			-- only runs while the logo is up; checks 10x/second instead of every frame
+			while alive and shown do
+				task.wait(0.05)
+				if os.clock() - lastMove > 0.15 and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+					break
+				end
+			end
+			if not shown then return end
+			shown = false
+			play(img, EASE_OUT, { ImageTransparency = 1 })
+			play(scale, EASE_OUT, { Scale = 0.94 })
+			local t = TweenService:Create(overlay, EASE_OUT, { BackgroundTransparency = 1 })
+			outTween = t
+			t.Completed:Connect(function()
+				if outTween == t and not shown then overlay.Visible = false; driftStop() end
+			end)
+			t:Play()
+		end)
+	end
+	local function fadeIn()
+		shown = true
+		overlay.Visible = true
+		driftStart()
+		play(overlay, EASE_IN, { BackgroundTransparency = 0 })
+		play(img, EASE_IN, { ImageTransparency = 0 })
+		play(scale, EASE_SCALE, { Scale = 1 })
+		idleWatch()
+	end
+
+	task.spawn(function()
+		local path, err = ensureLogo()
+		if not path then warn("[Aureus] logo: " .. tostring(err)) return end
+		if type(getcustomasset) ~= "function" then warn("[Aureus] logo: getcustomasset unavailable") return end
+		local ok, asset = pcall(getcustomasset, path)
+		if not (ok and asset) then warn("[Aureus] logo: couldn't load " .. path) return end
+		img.Image = asset
+		pcall(function() game:GetService("ContentProvider"):PreloadAsync({ img }) end) -- no hitch on the first drag
+		ready = true
+	end)
+
+	-- the menu only ever changes Position while it is being dragged: this handler just stamps a time
+	connect(holder:GetPropertyChangedSignal("Position"), function()
+		if not ready then return end
+		lastMove = os.clock()
+		if not shown then fadeIn() end
+	end)
+	local function resetOverlay()
+		if shown then return end
+		overlay.Visible = false
+		driftStop()
+		overlay.BackgroundTransparency, img.ImageTransparency = 1, 1
+		scale.Scale = 0.94
+	end
+	connect(holder:GetPropertyChangedSignal("Visible"), function()
+		-- LinoriaLib's open/close fade tweens every descendant of the window, so put the overlay back
+		-- to hidden both when the menu closes and once the open fade has finished
+		if not holder.Visible then shown = false end
+		resetOverlay()
+		if holder.Visible then task.delay(0.35, resetOverlay) end
+	end)
+end)()
 
 local function indexOf(list, name)
 	for i, v in ipairs(list) do if v == name then return i end end
@@ -1206,7 +1630,7 @@ end __iife()
 -- it's active, restoring whatever camera mode you were in the instant it drops. Weapon Check
 -- blocks it the instant you're holding one of the guns Triggerbot recognizes (trigWeaponClass /
 -- GunKind), same weapon list as the rest of the menu.
-local FM = { speed = 350, weaponCheck = true }
+local FM = { speed = 350, weaponCheck = true, needItem = false }
 local FMBind = newBinding("X", "Hold", "fakemacro_key")
 local FM_prevCamMode = nil
 local FM_airLocked = false
@@ -1222,51 +1646,99 @@ local function fakeMacroActive()
 	if not FMBind:IsActive() then return false end
 	if UIS:GetFocusedTextBox() then return false end
 	if not UIS:IsKeyDown(Enum.KeyCode.S) then return false end
-	if not holdingGun() then return false end -- "hold an item" requirement -- any tool, not just guns
+	if FM.needItem and not holdingGun() then return false end -- optional: only works with any tool equipped
 	if FM.weaponCheck and heldWeaponIsTrigger() then return false end
 	return true
 end
--- Re-applies the frozen rotation AFTER the built-in camera script has already read the mouse for
--- this frame (RenderPriority.Camera + 1), which is what actually blocks turning instead of merely
--- fighting with it. Position is left alone so the camera still follows you while airborne.
-connect(RunService.RenderStepped, function()
-	if not FM_airLocked or not FM_airRot then return end
+-- Fake Macro runs on the Humanoid's own WalkSpeed (no CFrame movement). While active:
+--  * WalkSpeed = the Speed slider, re-asserted every frame (and restored when the macro drops)
+--  * the Humanoid is told to walk along a direction that is refreshed from your camera ONLY while
+--    you are on the ground; in the air the camera turns freely but the direction stays frozen
+--  * first person is forced: CameraMode + zoom distance + the camera is placed at your head after
+--    the camera script runs, and your head/accessories are hidden locally so nothing blocks the view
+local FM_prevZoom, FM_origWS, FM_dir = nil, nil, nil
+local function fmHideHead(char, v)
+	for _, d in ipairs(char:GetChildren()) do
+		if d.Name == "Head" and d:IsA("BasePart") then
+			d.LocalTransparencyModifier = v
+		elseif d:IsA("Accessory") then
+			local h = d:FindFirstChild("Handle")
+			if h and h:IsA("BasePart") then h.LocalTransparencyModifier = v end
+		end
+	end
+end
+local function fmCameraOn()
+	if FM_prevCamMode ~= nil then return end
+	FM_prevCamMode = LP.CameraMode
+	FM_prevZoom = { min = LP.CameraMinZoomDistance, max = LP.CameraMaxZoomDistance }
+	local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+	FM_origWS = hum and hum.WalkSpeed or nil
+	pcall(function()
+		LP.CameraMinZoomDistance = 0.5
+		LP.CameraMaxZoomDistance = 0.5
+		LP.CameraMode = Enum.CameraMode.LockFirstPerson
+	end)
+end
+local function fmCameraOff()
+	if FM_prevCamMode == nil then return end
+	pcall(function()
+		if FM_prevZoom then
+			LP.CameraMaxZoomDistance = FM_prevZoom.max
+			LP.CameraMinZoomDistance = FM_prevZoom.min
+		end
+		LP.CameraMode = FM_prevCamMode
+		local char = LP.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum and FM_origWS then hum.WalkSpeed = FM_origWS end
+		if char then fmHideHead(char, 0) end
+	end)
+	FM_prevCamMode, FM_prevZoom, FM_origWS, FM_dir = nil, nil, nil, nil
+end
+
+local function fmDrive(hum)
+	if hum.WalkSpeed ~= FM.speed then hum.WalkSpeed = FM.speed end
+	if FM_dir then hum:Move(FM_dir, false) end
+end
+
+-- Bound AFTER the camera script (Camera + 1): puts the camera in your head and re-drives the Humanoid
+-- after the game's own controls already wrote their MoveDirection for this frame.
+local FM_LOCK_STEP = "AureusFMLock"
+pcall(RunService.UnbindFromRenderStep, RunService, FM_LOCK_STEP)
+RunService:BindToRenderStep(FM_LOCK_STEP, Enum.RenderPriority.Camera.Value + 1, function()
+	if FM_prevCamMode == nil then return end
 	local cam = workspace.CurrentCamera
-	if cam then cam.CFrame = CFrame.new(cam.CFrame.Position) * FM_airRot end
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local head = char and char:FindFirstChild("Head")
+	if hum then fmDrive(hum) end
+	if cam and head then
+		fmHideHead(char, 1)
+		cam.CFrame = CFrame.new(head.Position) * cam.CFrame.Rotation * CFrame.new(0, 0, -0.4)
+	end
 end)
 connect(RunService.Heartbeat, function(dt)
 	local cam = workspace.CurrentCamera
 	if not cam then return end
-	local on = fakeMacroActive()
-	if on and FM_prevCamMode == nil then
-		FM_prevCamMode = LP.CameraMode -- remember whatever they were actually using
-		LP.CameraMode = Enum.CameraMode.LockFirstPerson
-	elseif not on and FM_prevCamMode ~= nil then
-		LP.CameraMode = FM_prevCamMode
-		FM_prevCamMode = nil
-	end
-	if not on then
-		FM_airLocked, FM_airRot = false, nil
+	if not fakeMacroActive() then
+		fmCameraOff()
 		return
 	end
 	local char = LP.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not (hum and root) then return end
-	-- Only allowed to turn while grounded: the instant you leave the ground, the camera's current
-	-- rotation is captured and held until you land again.
-	local grounded = hum.FloorMaterial ~= Enum.Material.Air
-	if grounded then
-		FM_airLocked, FM_airRot = false, nil
-	elseif not FM_airLocked then
-		FM_airLocked, FM_airRot = true, cam.CFrame.Rotation
+	if not (hum and root) or hum.Health <= 0 then return end
+	fmCameraOn()
+	-- direction follows the camera only while grounded; airborne it stays what it was at takeoff
+	if hum.FloorMaterial ~= Enum.Material.Air or not FM_dir then
+		local look = cam.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude < 0.01 then
+			local rl = root.CFrame.LookVector
+			flat = Vector3.new(rl.X, 0, rl.Z)
+		end
+		if flat.Magnitude >= 0.01 then FM_dir = flat.Unit end
 	end
-	local look = cam.CFrame.LookVector
-	local flat = Vector3.new(look.X, 0, look.Z)
-	if flat.Magnitude < 0.01 then return end
-	flat = flat.Unit
-	local v = root.AssemblyLinearVelocity
-	root.AssemblyLinearVelocity = flat * FM.speed + Vector3.new(0, v.Y, 0) -- forward dash, gravity/jump untouched on Y
+	fmDrive(hum)
 end)
 
 ----------------------------------------------------------------
@@ -1363,7 +1835,11 @@ connect(RunService.Heartbeat, function()
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	if not hum then return end
 	if NJD.enabled then
-		njdApply(hum)
+		if NJD.height > 50 then
+			njdApply(hum)
+		elseif njdOrig[hum] then
+			njdRestore(hum) -- slider's back at 50: stop overriding height at all, truly default again
+		end
 		if UIS:GetFocusedTextBox() == nil and UIS:IsKeyDown(Enum.KeyCode.Space) then
 			hum.Jump = true
 		end
@@ -1382,6 +1858,8 @@ build("Player", function()
 		Callback = function(v) FM.speed = v end })
 	macroSec:AddToggle("fakemacro_weaponcheck", { Text = "Weapon Check", Default = true,
 		Callback = function(v) FM.weaponCheck = v end })
+	macroSec:AddToggle("fakemacro_needitem", { Text = "Only With Item Equipped", Default = false,
+		Callback = function(v) FM.needItem = v end })
 
 	local njdSec = PlayerMoveTab:AddLeftGroupbox("No Jump Delay")
 	njdSec:AddToggle("njd_enabled", { Text = "Enabled", Default = false,
@@ -2259,6 +2737,680 @@ build("Visuals", function()
 end)
 
 ----------------------------------------------------------------
+-- ESP LAYOUT + DOCKED ESP PREVIEW (Scythe.cc style)
+-- One layout is used by BOTH the real ESP and the preview, so they can never disagree.
+----------------------------------------------------------------
+ESP.pos = { name = "Top", dist = "Bottom", weapon = "Bottom", hp = "Left" } -- Top / Bottom / Left / Right
+ESP.items = { name = { key = "name" }, dist = { key = "dist" }, weapon = { key = "weapon" } }
+ESP.list, ESP.wc = {}, {}
+ESP.previewOn, ESP.previewSpin = false, true
+
+;(function()
+	local LAY = {
+		hasHp = false, ext = { Top = 0, Bottom = 0, Left = 0, Right = 0 },
+		hp = { x = 0, y = 0, w = 0, h = 0, vertical = true },
+		pos = { name = { cx = 0, ty = 0 }, dist = { cx = 0, ty = 0 }, weapon = { cx = 0, ty = 0 } },
+	}
+	-- x,y,fw,fh = the box. list[1..n] = { key, w, h }. Returns LAY (shared table: read it right away).
+	ESP.layout = function(x, y, fw, fh, hpOn, list, n)
+		local ext = LAY.ext
+		ext.Top, ext.Bottom, ext.Left, ext.Right = 3, 3, 3, 3
+		LAY.hasHp = hpOn and true or false
+		if hpOn then
+			local s, h = ESP.pos.hp, LAY.hp
+			if s == "Right" then
+				h.x, h.y, h.w, h.h, h.vertical = x + fw + 2, y - 1, 5, fh + 2, true; ext.Right = 10
+			elseif s == "Top" then
+				h.x, h.y, h.w, h.h, h.vertical = x - 1, y - 7, fw + 2, 5, false; ext.Top = 10
+			elseif s == "Bottom" then
+				h.x, h.y, h.w, h.h, h.vertical = x - 1, y + fh + 2, fw + 2, 5, false; ext.Bottom = 10
+			else
+				h.x, h.y, h.w, h.h, h.vertical = x - 7, y - 1, 5, fh + 2, true; ext.Left = 10
+			end
+		end
+		local sideL, sideR = 0, 0
+		for i = 1, n do
+			local it = list[i]
+			local s, p = ESP.pos[it.key], LAY.pos[it.key]
+			if s == "Top" then
+				p.cx, p.ty = x + fw / 2, y - ext.Top - it.h
+				ext.Top += it.h + 1
+			elseif s == "Left" then
+				p.cx, p.ty = x - ext.Left - it.w / 2, y + sideL
+				sideL += it.h + 1
+			elseif s == "Right" then
+				p.cx, p.ty = x + fw + ext.Right + it.w / 2, y + sideR
+				sideR += it.h + 1
+			else
+				p.cx, p.ty = x + fw / 2, y + fh + ext.Bottom
+				ext.Bottom += it.h + 1
+			end
+		end
+		return LAY
+	end
+end)()
+
+;(function()
+	local CAS = game:GetService("ContextActionService")
+	local TextService = game:GetService("TextService")
+	local gui = Library.ScreenGui
+	local FONT = Library.Font
+	local WIN_W = 250
+	local BLACK, WHITE = Color3.new(0, 0, 0), Color3.new(1, 1, 1)
+	local GREY = Color3.fromRGB(170, 170, 170)
+	local SLOTS = { "Top", "Bottom", "Left", "Right" }
+	local KEYS = { "name", "dist", "weapon" }
+
+	local function mk(class, props)
+		local o = Instance.new(class)
+		for k, v in pairs(props) do if k ~= "Parent" then o[k] = v end end
+		if props.Parent then o.Parent = props.Parent end
+		return o
+	end
+	local function theme(o, map) pcall(function() Library:AddToRegistry(o, map) end) end
+	local function stroke(p, col, th, tr, mode)
+		return mk("UIStroke", { Color = col, Thickness = th, Transparency = tr or 0,
+			LineJoinMode = Enum.LineJoinMode.Miter, ApplyStrokeMode = mode or Enum.ApplyStrokeMode.Contextual, Parent = p })
+	end
+	local function plabel(parent, text, props)
+		local p = { BackgroundTransparency = 1, Font = FONT, Text = text, TextSize = 13, TextColor3 = WHITE,
+			TextXAlignment = Enum.TextXAlignment.Left, TextStrokeTransparency = 1, ZIndex = 9, Parent = parent }
+		for k, v in pairs(props or {}) do p[k] = v end
+		local l = mk("TextLabel", p)
+		stroke(l, BLACK, 1)
+		return l
+	end
+
+	-- ───────── window (a sibling of the menu inside Linoria's own ScreenGui) ─────────
+	local winOuter = mk("Frame", { BackgroundColor3 = BLACK, BorderColor3 = BLACK, Size = UDim2.fromOffset(WIN_W, 400),
+		Visible = false, ZIndex = 2, Parent = gui })
+	local win = mk("Frame", { BackgroundColor3 = Library.BackgroundColor, BorderColor3 = Library.OutlineColor,
+		BorderMode = Enum.BorderMode.Inset, Size = UDim2.fromScale(1, 1), ZIndex = 3, Parent = winOuter })
+	theme(win, { BackgroundColor3 = "BackgroundColor", BorderColor3 = "OutlineColor" })
+	local accentBar = mk("Frame", { BackgroundColor3 = Library.AccentColor, BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 0, 2), ZIndex = 4, Parent = win })
+	theme(accentBar, { BackgroundColor3 = "AccentColor" })
+	Silent.espPreviewGui = winOuter -- destroyed by the existing unload cleanup
+	plabel(win, "ESP Preview", { Position = UDim2.fromOffset(7, 4), Size = UDim2.new(1, -70, 0, 16) })
+
+	local resetBtn = mk("TextButton", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -8, 1, -5), Size = UDim2.fromOffset(52, 14), Font = FONT, Text = "[reset]", TextSize = 12,
+		TextColor3 = GREY, AutoButtonColor = false, ZIndex = 9, Parent = win })
+	stroke(resetBtn, BLACK, 1)
+
+	local spinBtn = mk("TextButton", { BackgroundTransparency = 1, AutoButtonColor = false, AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 8, 1, -33), Size = UDim2.new(1, -16, 0, 14), Text = "", Font = FONT, TextSize = 11,
+		TextColor3 = Color3.fromRGB(150, 150, 150), TextXAlignment = Enum.TextXAlignment.Left,
+		TextStrokeTransparency = 1, ZIndex = 9, Parent = win })
+	stroke(spinBtn, BLACK, 1)
+	local function refreshSpin() spinBtn.Text = (ESP.previewSpin and "[x] " or "[ ] ") .. "Spin enabled" end
+	spinBtn.MouseButton1Click:Connect(function() ESP.previewSpin = not ESP.previewSpin; refreshSpin() end)
+	refreshSpin()
+
+	local hintDefault = "LMB rotate | wheel zoom"
+	local hint = plabel(win, hintDefault, { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 8, 1, -19),
+		Size = UDim2.new(1, -16, 0, 14), TextSize = 11, TextColor3 = Color3.fromRGB(150, 150, 150),
+		TextTruncate = Enum.TextTruncate.AtEnd })
+	plabel(win, "drag name / dist / weapon / hp to move them", { AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 8, 1, -5), Size = UDim2.new(1, -70, 0, 14), TextSize = 11,
+		TextColor3 = Color3.fromRGB(110, 110, 110), TextTruncate = Enum.TextTruncate.AtEnd })
+
+	local vpOuter = mk("Frame", { BackgroundColor3 = BLACK, BorderColor3 = BLACK, Position = UDim2.fromOffset(8, 24),
+		Size = UDim2.new(1, -16, 1, -76), ZIndex = 4, Parent = win })
+	local vpInner = mk("Frame", { BackgroundColor3 = Color3.fromRGB(16, 16, 16), BorderColor3 = Library.OutlineColor,
+		BorderMode = Enum.BorderMode.Inset, Size = UDim2.fromScale(1, 1), ClipsDescendants = true, ZIndex = 5, Parent = vpOuter })
+	local vp = mk("ViewportFrame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+		Ambient = Color3.fromRGB(170, 170, 170), LightColor = WHITE, LightDirection = Vector3.new(-0.4, -0.8, -0.6),
+		ZIndex = 6, Parent = vpInner })
+	local cam = mk("Camera", { FieldOfView = 40, Parent = vp })
+	vp.CurrentCamera = cam
+	local overlay = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ClipsDescendants = true,
+		ZIndex = 7, Parent = vpInner })
+	local loading = plabel(overlay, "loading avatar...", { Size = UDim2.fromScale(1, 1),
+		TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, TextColor3 = Color3.fromRGB(150, 150, 150), ZIndex = 20 })
+
+	-- ESP visuals (same layering as the real Drawing objects)
+	local function rect(z, col, th)
+		local f = mk("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ZIndex = z, Parent = overlay })
+		return f, stroke(f, col, th, 0, Enum.ApplyStrokeMode.Border)
+	end
+	local function solid(z, col, round)
+		local f = mk("Frame", { BackgroundColor3 = col, BorderSizePixel = 0, Visible = false, ZIndex = z, Parent = overlay })
+		if round then mk("UICorner", { CornerRadius = UDim.new(1, 0), Parent = f }) end
+		return f
+	end
+	local lineOut, line = solid(9, BLACK), solid(10, WHITE)
+	lineOut.AnchorPoint, line.AnchorPoint = Vector2.new(0.5, 0.5), Vector2.new(0.5, 0.5)
+	local dotOut, dot = solid(9, BLACK, true), solid(10, WHITE, true)
+	dotOut.AnchorPoint, dot.AnchorPoint = Vector2.new(0.5, 0.5), Vector2.new(0.5, 0.5)
+	local boxOut = rect(11, BLACK, 3)
+	local box, boxStroke = rect(12, WHITE, 1)
+	local hpBack, hpFill = solid(13, BLACK), solid(14, Color3.fromRGB(70, 255, 110))
+
+	local ghostStrokes = {}
+	local function ghost(w, h, centered)
+		local f = mk("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ZIndex = 15,
+			AnchorPoint = centered and Vector2.new(0.5, 0.5) or Vector2.zero, Size = UDim2.fromOffset(w, h), Parent = overlay })
+		local s = stroke(f, Library.AccentColor, 1, 0.65, Enum.ApplyStrokeMode.Border)
+		ghostStrokes[#ghostStrokes + 1] = s
+		return { frame = f, stroke = s }
+	end
+	local hpGhosts = {}
+	for _, s in ipairs(SLOTS) do hpGhosts[s] = ghost(5, 20, false) end
+
+	local L = {}
+	for _, key in ipairs(KEYS) do
+		local lbl = plabel(overlay, "", { AnchorPoint = Vector2.new(0.5, 0.5), TextXAlignment = Enum.TextXAlignment.Center,
+			BackgroundColor3 = BLACK, ZIndex = 17, Visible = false, Active = true })
+		L[key] = { lbl = lbl, w = 40, h = 14, cur = nil, text = nil, ghosts = {} }
+		for _, s in ipairs(SLOTS) do L[key].ghosts[s] = ghost(40, 14, true) end
+	end
+	local hpHit = mk("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Active = true, Visible = false,
+		ZIndex = 18, Parent = overlay })
+
+	-- ───────── avatar: R6, idle pose, accessories placed by hand ─────────
+	local model, ref, baseDist, loadId, loadStarted = nil, nil, 8, 0, false
+	local function setStatus(t) loading.Visible = true; loading.Text = t end
+	local function withTimeout(sec, fn)
+		local done, result = false, nil
+		task.spawn(function()
+			local ok, r = pcall(fn)
+			if ok then result = r end
+			done = true
+		end)
+		local t0 = os.clock()
+		while not done and os.clock() - t0 < sec do task.wait(0.1) end
+		return result
+	end
+	local function fromDescriptionR6()
+		return withTimeout(15, function()
+			local desc = Players:GetHumanoidDescriptionFromUserId(LP.UserId)
+			return Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R6)
+		end)
+	end
+	local function fromCharacter()
+		local char = LP.Character
+		local h = char and char:FindFirstChildOfClass("Humanoid")
+		if not h or h.RigType ~= Enum.HumanoidRigType.R6 then return nil end
+		return withTimeout(5, function()
+			local saved = {}
+			for _, d in ipairs(char:GetDescendants()) do
+				local ok, v = pcall(function() return d.Archivable end)
+				if ok and v == false then saved[#saved + 1] = d; pcall(function() d.Archivable = true end) end
+			end
+			local was = char.Archivable
+			char.Archivable = true
+			local clone = char:Clone()
+			char.Archivable = was
+			for _, d in ipairs(saved) do pcall(function() d.Archivable = false end) end
+			return clone
+		end)
+	end
+	local function fromUserId()
+		return withTimeout(10, function() return Players:CreateHumanoidModelFromUserId(LP.UserId) end)
+	end
+	local function resolveJoints(m, rootPart)
+		local adj = {}
+		for _, j in ipairs(m:GetDescendants()) do
+			if (j:IsA("Motor6D") or j:IsA("Weld")) and j.Part0 and j.Part1 then
+				adj[j.Part0] = adj[j.Part0] or {}
+				adj[j.Part1] = adj[j.Part1] or {}
+				table.insert(adj[j.Part0], j)
+				table.insert(adj[j.Part1], j)
+			end
+		end
+		local seen, queue, qi = { [rootPart] = true }, { rootPart }, 1
+		while queue[qi] do
+			local p = queue[qi]
+			qi += 1
+			for _, j in ipairs(adj[p] or {}) do
+				local child, cf
+				if j.Part0 == p then child, cf = j.Part1, p.CFrame * j.C0 * j.C1:Inverse()
+				else child, cf = j.Part0, p.CFrame * j.C1 * j.C0:Inverse() end
+				if child and not seen[child] then
+					seen[child] = true
+					child.CFrame = cf
+					table.insert(queue, child)
+				end
+			end
+		end
+		for _, a in ipairs(m:GetChildren()) do
+			local handle = a:IsA("Accessory") and a:FindFirstChild("Handle")
+			if handle and handle:IsA("BasePart") and not seen[handle] then
+				for _, att in ipairs(handle:GetChildren()) do
+					if att:IsA("Attachment") then
+						local body
+						for part in pairs(seen) do
+							local b = part:FindFirstChild(att.Name)
+							if b and b:IsA("Attachment") then body = b break end
+						end
+						if body then handle.CFrame = body.WorldCFrame * att.CFrame:Inverse() break end
+					end
+				end
+			end
+		end
+	end
+	local function prepare(m)
+		if not m then return false, "nothing returned" end
+		for _, d in ipairs(m:GetDescendants()) do
+			if d:IsA("BaseScript") or d:IsA("Highlight") or d:IsA("BillboardGui") or d:IsA("SurfaceGui")
+				or d:IsA("ForceField") or d:IsA("Sound") or d:IsA("Tool") or d:IsA("Animator") or d:IsA("AnimationController") then
+				pcall(function() d:Destroy() end)
+			end
+		end
+		local parts = 0
+		for _, d in ipairs(m:GetDescendants()) do
+			if d:IsA("BasePart") then
+				parts += 1
+				d.Anchored = true
+				pcall(function() d.LocalTransparencyModifier = 0 end)
+			elseif d:IsA("Motor6D") then
+				pcall(function() d.Transform = CFrame.new() end)
+			end
+		end
+		if parts == 0 then return false, "no parts" end
+		local hum = m:FindFirstChildOfClass("Humanoid")
+		if hum then hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None end
+		local rootPart = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+		if not rootPart then return false, "no root part" end
+		m.Name = "PreviewModel"
+		pcall(function() m.PrimaryPart = rootPart end)
+		pcall(function() m:PivotTo(CFrame.new()) end)
+		m.Parent = vp
+		resolveJoints(m, rootPart)
+		local _, size = m:GetBoundingBox()
+		if size.Magnitude < 1 then m.Parent = nil return false, "empty bounds" end
+		local head = m:FindFirstChild("Head")
+		local rp = rootPart.Position
+		local topY = head and (head.Position.Y + head.Size.Y / 2 + 0.1) or (rp.Y + 2.8)
+		local botY = rp.Y - math.max((hum and hum.HipHeight or 2) + 1, 3)
+		local focus = Vector3.new(rp.X, (topY + botY) / 2, rp.Z)
+		if model then model:Destroy() end
+		model = m
+		baseDist = ((topY - botY) / 2) / math.tan(math.rad(cam.FieldOfView / 2)) * 1.6
+		ref = { head = head, root = rootPart, hum = hum, focus = focus }
+		cam.CFrame = CFrame.lookAt(focus + Vector3.new(0, 0, -baseDist), focus)
+		loading.Visible = false
+		return true
+	end
+	local function loadAvatar()
+		loadId += 1
+		local id = loadId
+		task.spawn(function()
+			setStatus("loading avatar...")
+			local sources = {
+				{ "building R6 from your avatar", fromDescriptionR6 },
+				{ "cloning your R6 character", fromCharacter },
+				{ "building from userId", fromUserId },
+			}
+			local why = "?"
+			for _, s in ipairs(sources) do
+				if not winOuter.Parent or id ~= loadId then return end
+				setStatus(s[1] .. "...")
+				local ok, m = pcall(s[2])
+				local good, reason = prepare(ok and m or nil)
+				if good then return end
+				why = s[1] .. ": " .. tostring(reason)
+			end
+			if winOuter.Parent and id == loadId then setStatus("avatar failed (" .. why .. ")\nclick [reset] to retry") end
+		end)
+	end
+
+	-- ───────── docking: attached to the menu, only while the Visuals tab is open ─────────
+	local tabOn = false
+	local show0, hide0 = VisualsTab.ShowTab, VisualsTab.HideTab
+	VisualsTab.HideTab = function(self) tabOn = false; return hide0(self) end
+	VisualsTab.ShowTab = function(self) show0(self); tabOn = true end
+
+	local dockSide, dockLastX, flipT0, flipFrom = nil, 0, -10, 0
+	local FLIP_TIME = 0.28
+	local function updateDock()
+		local holder = Window.Holder
+		local show = ESP.previewOn and tabOn and holder and holder.Visible
+		winOuter.Visible = show and true or false
+		if not show then dockSide = nil return end
+		local ap, as = holder.AbsolutePosition, holder.AbsoluteSize
+		local sw = gui.AbsoluteSize.X
+		local side = (ap.X + as.X + 3 + WIN_W > sw) and "left" or "right"
+		local x = (side == "right") and (ap.X + as.X + 3) or (ap.X - WIN_W - 3)
+		if dockSide ~= nil and side ~= dockSide then flipT0, flipFrom = os.clock(), dockLastX end
+		dockSide = side
+		local t = (os.clock() - flipT0) / FLIP_TIME
+		if t < 1 then x = flipFrom + (x - flipFrom) * (1 - (1 - t) ^ 3) end
+		dockLastX = x
+		winOuter.Size = UDim2.fromOffset(WIN_W, as.Y)
+		winOuter.Position = UDim2.fromOffset(x, ap.Y)
+	end
+
+	-- ───────── input ─────────
+	local State = { yaw = 0.35, pitch = 0.12, zoom = 1 }
+	local rotating, lastMouse = false, nil
+	local drag, hover = nil, nil
+	local overWin = false
+	vpOuter.MouseEnter:Connect(function() overWin = true end)
+	vpOuter.MouseLeave:Connect(function() overWin = false end)
+	local function overPreview() return winOuter.Visible and overWin end
+	local function mouseLocal() return UIS:GetMouseLocation() - overlay.AbsolutePosition end
+
+	local hpCur, hpVertical = nil, true
+	local function beginDrag(kind, p0)
+		drag = { kind = kind, p0 = p0, in0 = UIS:GetMouseLocation() }
+		hover = (kind == "hp") and ESP.pos.hp or ESP.pos[kind]
+	end
+	local function dragPoint() return drag.p0 + (UIS:GetMouseLocation() - drag.in0) end
+
+	for _, key in ipairs(KEYS) do
+		local l = L[key]
+		l.lbl.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 and l.cur then beginDrag(key, l.cur) end
+		end)
+	end
+	hpHit.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 and hpCur then
+			beginDrag("hp", Vector2.new(hpCur.x + hpCur.w / 2, hpCur.y + hpCur.h / 2))
+		end
+	end)
+
+	connect(UIS.InputBegan, function(i)
+		local t = i.UserInputType
+		if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.MouseButton2 then return end
+		if not overPreview() then return end
+		task.defer(function()
+			if drag then return end
+			rotating, lastMouse = true, UIS:GetMouseLocation()
+		end)
+	end)
+	connect(UIS.InputEnded, function(i)
+		local t = i.UserInputType
+		if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 then rotating, lastMouse = false, nil end
+		if t == Enum.UserInputType.MouseButton1 and drag then
+			local d, h = drag, hover
+			drag, hover = nil, nil
+			if h then ESP.pos[d.kind] = h end
+		end
+	end)
+
+	pcall(function() CAS:UnbindAction("AureusPreviewWheel") end)
+	CAS:BindActionAtPriority("AureusPreviewWheel", function(_, _, input)
+		if not winOuter.Parent then
+			pcall(function() CAS:UnbindAction("AureusPreviewWheel") end)
+			return Enum.ContextActionResult.Pass
+		end
+		if overPreview() then
+			State.zoom = math.clamp(State.zoom * (1 - input.Position.Z * 0.1), 0.35, 2.5)
+			return Enum.ContextActionResult.Sink
+		end
+		return Enum.ContextActionResult.Pass
+	end, false, 3000, Enum.UserInputType.MouseWheel)
+
+	resetBtn.MouseButton1Click:Connect(function()
+		State.yaw, State.pitch, State.zoom = 0.35, 0.12, 1
+		if not ref then loadAvatar() end
+	end)
+	resetBtn.MouseEnter:Connect(function() resetBtn.TextColor3 = Library.AccentColor end)
+	resetBtn.MouseLeave:Connect(function() resetBtn.TextColor3 = GREY end)
+
+	-- ───────── render ─────────
+	local yaw, pitch, zoom = State.yaw, State.pitch, State.zoom
+	local function project(world, cf, W, H, tanHalf)
+		local rel = cf:PointToObjectSpace(world)
+		local depth = -rel.Z
+		local d = math.max(depth, 0.05)
+		local p = Vector2.new((0.5 + 0.5 * rel.X / (tanHalf * d * (W / H))) * W, (0.5 - 0.5 * rel.Y / (tanHalf * d)) * H)
+		return p, depth > 0 and p.X >= 0 and p.X <= W and p.Y >= 0 and p.Y <= H
+	end
+	local function edgePoint(cf, worldPos, W, H)
+		local rel = cf:PointToObjectSpace(worldPos)
+		local dir = Vector2.new(rel.X, -rel.Y)
+		if dir.Magnitude < 1e-3 then dir = Vector2.new(0, 1) end
+		dir = dir.Unit
+		local half = Vector2.new(W / 2 - 20, H / 2 - 20)
+		local sx = dir.X ~= 0 and half.X / math.abs(dir.X) or math.huge
+		local sy = dir.Y ~= 0 and half.Y / math.abs(dir.Y) or math.huge
+		return Vector2.new(W / 2, H / 2) + dir * math.min(sx, sy)
+	end
+	local function setLine(f, a, b, th)
+		local d = b - a
+		f.Position = UDim2.fromOffset((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+		f.Size = UDim2.fromOffset(d.Magnitude, th)
+		f.Rotation = math.deg(math.atan2(d.Y, d.X))
+	end
+	local function textSize(text)
+		local c = ESP.wc["p:" .. text]
+		if not c then
+			local ok, sz = pcall(function() return TextService:GetTextSize(text, 13, FONT, Vector2.new(400, 50)) end)
+			c = ok and sz.X or #text * 7
+			ESP.wc["p:" .. text] = c
+		end
+		return c + 8
+	end
+
+	connect(RunService.RenderStepped, function(dt)
+		updateDock()
+		if rotating then
+			local m = UIS:GetMouseLocation()
+			if lastMouse then
+				local d = m - lastMouse
+				State.yaw += d.X * 0.012
+				State.pitch = math.clamp(State.pitch + d.Y * 0.01, -1.2, 1.2)
+			end
+			lastMouse = m
+		elseif ESP.previewSpin then
+			State.yaw -= dt * 0.035
+		end
+
+		if not winOuter.Visible then rotating, drag, lastMouse = false, nil, nil return end
+		if not loadStarted then loadStarted = true; loadAvatar() end
+		if not ref then return end
+		local W, H = overlay.AbsoluteSize.X, overlay.AbsoluteSize.Y
+		if W < 20 or H < 20 then return end
+
+		local ac = Library.AccentColor
+		for _, s in ipairs(ghostStrokes) do s.Color = ac end
+
+		local k = 1 - math.exp(-dt * 14)
+		yaw += (State.yaw - yaw) * k
+		pitch += (State.pitch - pitch) * k
+		zoom += (State.zoom - zoom) * k
+		local center = ref.focus
+		local cp = math.cos(pitch)
+		local camPos = center + Vector3.new(math.sin(yaw) * cp, math.sin(pitch), -math.cos(yaw) * cp) * (baseDist * zoom)
+		local cf = CFrame.lookAt(camPos, center)
+		cam.CFrame = cf
+		local tanHalf = math.tan(math.rad(cam.FieldOfView / 2))
+
+		local head, rootPart, hum = ref.head, ref.root, ref.hum
+		local rootPos = rootPart.Position
+		local topWorld = head and (head.Position + Vector3.new(0, head.Size.Y / 2 + 0.1, 0)) or (rootPos + Vector3.new(0, 2.8, 0))
+		local botWorld = rootPos - Vector3.new(0, math.max((hum and hum.HipHeight or 2) + 1, 3), 0)
+		local rp = project(rootPos, cf, W, H, tanHalf)
+		local top = project(topWorld, cf, W, H, tanHalf)
+		local bot = project(botWorld, cf, W, H, tanHalf)
+		local bh = math.max(math.abs(bot.Y - top.Y), 4)
+		local bw = bh * 0.55
+		local x, y = math.floor(rp.X - bw / 2), math.floor(math.min(top.Y, bot.Y))
+		local fw, fh = math.floor(bw), math.floor(bh)
+
+		-- box
+		boxOut.Visible, box.Visible = ESP.box, ESP.box
+		if ESP.box then
+			local at, size = UDim2.fromOffset(x, y), UDim2.fromOffset(fw, fh)
+			boxOut.Position, boxOut.Size, box.Position, box.Size = at, size, at, size
+			boxStroke.Color = ESP.boxColor
+		end
+
+		-- label list (same structure the real ESP builds)
+		local list, n = ESP.list, 0
+		local realDist = (rootPos - camPos).Magnitude
+		local texts = { name = LP.DisplayName, dist = "[" .. math.floor(realDist) .. "m]", weapon = "Revolver" }
+		for _, key in ipairs(KEYS) do
+			if ESP[key] then
+				n += 1
+				local it = ESP.items[key]
+				it.w, it.h = textSize(texts[key]), 14
+				list[n] = it
+			end
+		end
+
+		-- while dragging: where each slot would put the dragged thing
+		local anchors, rects
+		local dk = drag and drag.kind
+		if dk then
+			anchors, rects = {}, {}
+			local old = ESP.pos[dk]
+			for _, s in ipairs(SLOTS) do
+				ESP.pos[dk] = s
+				local Lr = ESP.layout(x, y, fw, fh, ESP.health, list, n)
+				if dk == "hp" then
+					local r = Lr.hp
+					rects[s] = { x = r.x, y = r.y, w = r.w, h = r.h, v = r.vertical }
+				elseif Lr.pos[dk] then
+					anchors[s] = Vector2.new(Lr.pos[dk].cx, Lr.pos[dk].ty + 7)
+				end
+			end
+			ESP.pos[dk] = old
+		end
+		local Lr = ESP.layout(x, y, fw, fh, ESP.health, list, n)
+
+		-- health bar (any of the 4 sides)
+		local wantHp = ESP.health
+		hpBack.Visible, hpFill.Visible, hpHit.Visible = wantHp, wantHp, wantHp
+		for _, g in pairs(hpGhosts) do g.frame.Visible = false end
+		if wantHp then
+			local hpDrag = dk == "hp"
+			local tg
+			if hpDrag then
+				local m = dragPoint()
+				local best, bd = hover, math.huge
+				for s, r in pairs(rects) do
+					local d = (Vector2.new(r.x + r.w / 2, r.y + r.h / 2) - m).Magnitude
+					if d < bd then best, bd = s, d end
+				end
+				hover = best
+				local r = rects[hover]
+				tg = { x = r.x, y = r.y, w = r.w, h = r.h, v = r.v }
+			else
+				local r = Lr.hp
+				tg = { x = r.x, y = r.y, w = r.w, h = r.h, v = r.vertical }
+			end
+			if not hpCur then hpCur = { x = tg.x, y = tg.y, w = tg.w, h = tg.h } end
+			local kk = 1 - math.exp(-dt * (hpDrag and 35 or 16))
+			hpCur.x += (tg.x - hpCur.x) * kk
+			hpCur.y += (tg.y - hpCur.y) * kk
+			hpCur.w += (tg.w - hpCur.w) * kk
+			hpCur.h += (tg.h - hpCur.h) * kk
+			hpVertical = tg.v
+			local frac = 0.05 + 0.95 * (0.5 + 0.5 * math.sin(os.clock() * 0.9))
+			local bx, by, bw2, bh2 = math.floor(hpCur.x), math.floor(hpCur.y), math.floor(hpCur.w), math.floor(hpCur.h)
+			hpBack.Position, hpBack.Size = UDim2.fromOffset(bx, by), UDim2.fromOffset(bw2, bh2)
+			hpHit.Position, hpHit.Size = UDim2.fromOffset(bx - 4, by - 4), UDim2.fromOffset(bw2 + 8, bh2 + 8)
+			if hpVertical then
+				local fillH = math.max(math.floor((bh2 - 2) * frac), 1)
+				hpFill.Position, hpFill.Size = UDim2.fromOffset(bx + 1, by + 1 + (bh2 - 2) - fillH), UDim2.fromOffset(math.max(bw2 - 2, 1), fillH)
+			else
+				local fillW = math.max(math.floor((bw2 - 2) * frac), 1)
+				hpFill.Position, hpFill.Size = UDim2.fromOffset(bx + 1, by + 1), UDim2.fromOffset(fillW, math.max(bh2 - 2, 1))
+			end
+			hpFill.BackgroundColor3 = ESP.healthLow:Lerp(ESP.healthHigh, frac)
+			if hpDrag then
+				for s, g in pairs(hpGhosts) do
+					local r = rects[s]
+					g.frame.Visible = true
+					g.frame.Position, g.frame.Size = UDim2.fromOffset(r.x, r.y), UDim2.fromOffset(r.w, r.h)
+					g.stroke.Transparency = (s == hover) and 0 or 0.65
+				end
+			end
+		else
+			hpCur = nil
+			if dk == "hp" then drag = nil end
+		end
+
+		-- tracer
+		local showTr = false
+		if ESP.tracer then
+			local o, from = ESP.tracerOrigin, nil
+			if o == "Mouse" then
+				local m = mouseLocal()
+				from = (m.X >= 0 and m.X <= W and m.Y >= 0 and m.Y <= H) and m or Vector2.new(W / 2, H)
+			elseif o == "Top" then from = Vector2.new(W / 2, 0)
+			elseif o == "Center" then from = Vector2.new(W / 2, H / 2)
+			else from = Vector2.new(W / 2, H) end
+			local mode = ESP.tracerTarget
+			local tw = (mode == "Head") and topWorld or ((mode == "Torso") and rootPos or botWorld)
+			local tp, tOn = project(tw, cf, W, H, tanHalf)
+			local to = tOn and tp or edgePoint(cf, tw, W, H)
+			if (to - from).Magnitude > 2 then
+				showTr = true
+				local col, th = ESP.tracerColor, ESP.tracerThick
+				setLine(lineOut, from, to, th + 2)
+				setLine(line, from, to, th)
+				line.BackgroundColor3 = col
+				dotOut.Position, dotOut.Size = UDim2.fromOffset(to.X, to.Y), UDim2.fromOffset((3 + th) * 2, (3 + th) * 2)
+				dot.Position, dot.Size = UDim2.fromOffset(to.X, to.Y), UDim2.fromOffset((2 + th) * 2, (2 + th) * 2)
+				dot.BackgroundColor3 = col
+			end
+		end
+		lineOut.Visible, line.Visible, dotOut.Visible, dot.Visible = showTr, showTr, showTr, showTr
+
+		-- text labels (name / distance / weapon) in any of the 4 slots
+		local hintText = hintDefault
+		local colors = { name = ESP.nameColor, dist = ESP.distColor, weapon = ESP.weaponColor }
+		for _, key in ipairs(KEYS) do
+			local l = L[key]
+			if not ESP[key] then
+				l.lbl.Visible = false
+				for _, g in pairs(l.ghosts) do g.frame.Visible = false end
+				if dk == key then drag = nil end
+			else
+				local text = texts[key]
+				if text ~= l.text then
+					l.text = text
+					l.w, l.h = textSize(text), 14
+					l.lbl.Text = text
+					l.lbl.Size = UDim2.fromOffset(l.w, l.h)
+				end
+				l.lbl.TextColor3 = colors[key]
+				l.lbl.Visible = true
+				local pp = Lr.pos[key]
+				local target = Vector2.new(pp.cx, pp.ty + l.h / 2)
+				local dragging = dk == key
+				if dragging then
+					local m = dragPoint()
+					target = Vector2.new(math.clamp(m.X, l.w / 2 + 2, math.max(W - l.w / 2 - 2, l.w / 2 + 2)), m.Y)
+					local best, bd = hover, math.huge
+					for s, a in pairs(anchors) do
+						local d = (a - target).Magnitude
+						if d < bd then best, bd = s, d end
+					end
+					hover = best
+					hintText = "release to snap: " .. tostring(hover)
+				end
+				l.cur = l.cur and l.cur:Lerp(target, 1 - math.exp(-dt * (dragging and 35 or 16))) or target
+				l.lbl.Position = UDim2.fromOffset(l.cur.X, l.cur.Y)
+				l.lbl.BackgroundTransparency = dragging and 0.5 or 1
+				for _, s in ipairs(SLOTS) do
+					local g = l.ghosts[s]
+					g.frame.Visible = dragging
+					if dragging and anchors[s] then
+						g.frame.Size = UDim2.fromOffset(l.w, l.h)
+						g.frame.Position = UDim2.fromOffset(anchors[s].X, anchors[s].Y)
+						g.stroke.Transparency = (s == hover) and 0 or 0.65
+					end
+				end
+			end
+		end
+		if dk == "hp" then hintText = "release to snap: " .. tostring(hover) end
+		hint.Text = hintText
+	end)
+end)()
+
+build("Visuals (ESP Preview)", function()
+	local sec = VisualsTab:AddLeftGroupbox("ESP Preview")
+	sec:AddToggle("esp_preview_enabled", { Text = "ESP Preview", Default = false,
+		Callback = function(v) ESP.previewOn = v end })
+end)
+
+----------------------------------------------------------------
 -- REAL-PLAYER ESP RENDERER (Drawing API)
 ----------------------------------------------------------------
 local hasDrawing = type(Drawing) ~= "nil"
@@ -2350,47 +3502,70 @@ local function espUpdate(p, cam, vs)
 		S(e.boxOut, "Visible", false); S(e.box, "Visible", false)
 	end
 
-	if ESP.health then
+	-- text labels: gathered into one list, then laid out by the shared ESP.layout (same one the preview uses)
+	local list, n, items = ESP.list, 0, ESP.items
+	local sN, sD, sW = false, false, false
+	local it
+	if ESP.name then
+		n += 1; it = items.name
+		it.obj, it.text, it.col = e.nameT, p.DisplayName, ESP.nameColor
+		list[n] = it; sN = true
+	end
+	if ESP.dist then
+		n += 1; it = items.dist
+		it.obj, it.text, it.col = e.distT, "[" .. math.floor((rootPos - cam.CFrame.Position).Magnitude) .. "m]", ESP.distColor
+		list[n] = it; sD = true
+	end
+	if ESP.weapon then
+		local tool = char:FindFirstChildOfClass("Tool")
+		n += 1; it = items.weapon
+		it.obj, it.text, it.col = e.weaponT, tool and (tool.Name:gsub("[%[%]]", "")) or "none", ESP.weaponColor
+		list[n] = it; sW = true
+	end
+	local wc = ESP.wc
+	for i = 1, n do
+		it = list[i]
+		S(it.obj, "Text", it.text)
+		local tw2 = wc[it.text]
+		if not tw2 then
+			tw2 = it.obj.TextBounds.X
+			if tw2 < 1 then tw2 = #it.text * 7 end
+			wc[it.text] = tw2
+		end
+		it.w, it.h = tw2, 13
+	end
+
+	local Lr = ESP.layout(x, y, fw, fh, ESP.health, list, n)
+
+	if ESP.health and Lr.hasHp then
+		local r = Lr.hp
 		local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-		local hx = x - 7
-		local barH = math.max(math.floor(fh * frac), 1)
-		S(e.hpBack, "Position", Vector2.new(hx, y - 1)); S(e.hpBack, "Size", Vector2.new(5, fh + 2))
-		S(e.hpFill, "Position", Vector2.new(hx + 1, y + fh - barH)); S(e.hpFill, "Size", Vector2.new(3, barH))
+		S(e.hpBack, "Position", Vector2.new(r.x, r.y)); S(e.hpBack, "Size", Vector2.new(r.w, r.h))
+		if r.vertical then
+			local barH = math.max(math.floor((r.h - 2) * frac), 1)
+			S(e.hpFill, "Position", Vector2.new(r.x + 1, r.y + 1 + (r.h - 2) - barH))
+			S(e.hpFill, "Size", Vector2.new(r.w - 2, barH))
+		else
+			local barW = math.max(math.floor((r.w - 2) * frac), 1)
+			S(e.hpFill, "Position", Vector2.new(r.x + 1, r.y + 1))
+			S(e.hpFill, "Size", Vector2.new(barW, r.h - 2))
+		end
 		S(e.hpFill, "Color", ESP.healthLow:Lerp(ESP.healthHigh, frac))
 		S(e.hpBack, "Visible", true); S(e.hpFill, "Visible", true)
 	else
 		S(e.hpBack, "Visible", false); S(e.hpFill, "Visible", false)
 	end
 
-	local cx = x + fw / 2
-	if ESP.name then
-		S(e.nameT, "Text", p.DisplayName)
-		S(e.nameT, "Color", ESP.nameColor)
-		S(e.nameT, "Position", Vector2.new(cx, y - 16)) -- 13px text + 3px gap (no TextBounds read)
-		S(e.nameT, "Visible", true)
-	else
-		S(e.nameT, "Visible", false)
+	for i = 1, n do
+		it = list[i]
+		local pp = Lr.pos[it.key]
+		S(it.obj, "Color", it.col)
+		S(it.obj, "Position", Vector2.new(pp.cx, pp.ty))
+		S(it.obj, "Visible", true)
 	end
-
-	local below = y + fh + 3
-	if ESP.dist then
-		S(e.distT, "Text", "[" .. math.floor((rootPos - cam.CFrame.Position).Magnitude) .. "m]")
-		S(e.distT, "Color", ESP.distColor)
-		S(e.distT, "Position", Vector2.new(cx, below))
-		S(e.distT, "Visible", true)
-		below += 16
-	else
-		S(e.distT, "Visible", false)
-	end
-	if ESP.weapon then
-		local tool = char:FindFirstChildOfClass("Tool")
-		S(e.weaponT, "Text", tool and (tool.Name:gsub("[%[%]]", "")) or "none")
-		S(e.weaponT, "Color", ESP.weaponColor)
-		S(e.weaponT, "Position", Vector2.new(cx, below))
-		S(e.weaponT, "Visible", true)
-	else
-		S(e.weaponT, "Visible", false)
-	end
+	if not sN then S(e.nameT, "Visible", false) end
+	if not sD then S(e.distT, "Visible", false) end
+	if not sW then S(e.weaponT, "Visible", false) end
 
 	local showTr = false
 	if ESP.tracer then
@@ -3087,9 +4262,7 @@ local function __iife()
 		if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
 	end)
 
-	-- FIX (requested): the music panel now closes together with the main menu. It polls the
-	-- window's own visibility (same check FX.isOpen uses lower in the script) and force-hides
-	-- itself the instant the menu closes, whatever RightShift / Unload / config did to close it.
+	-- the music panel closes together with the main menu
 	local function mainMenuOpen()
 		local ok, open = pcall(function()
 			if Window.Holder then return Window.Holder.Visible end
@@ -3586,9 +4759,7 @@ build("PlayerList", function()
 	-- Full-screen, invisible, sits BEHIND the popup (lower ZIndex, same parent gui so ZIndex
 	-- ordering is guaranteed) and only catches clicks while the popup is open. The popup's own
 	-- buttons are on top of it, so clicking them never reaches the catcher -- only a genuine
-	-- click elsewhere does. This replaces the old "is the mouse inside these coordinates" check,
-	-- which misfired on real clicks on the lower rows (stale AbsolutePosition timing) and closed
-	-- the popup after the very first checkbox instead of letting you click the rest.
+	-- click elsewhere does.
 	local ppCatcher = ppMk("TextButton", {
 		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, AutoButtonColor = false, Text = "",
 		Visible = false, ZIndex = 1,
@@ -3916,15 +5087,8 @@ build("Settings (themes)", function()
 	end)
 	ThemeManager:SetFolder("Aureus")
 	ThemeManager:ApplyToTab(SettingsTab)
-	-- NOTE: an earlier version of this tried to rename ThemeManager's built-in "Default" entry to
-	-- "Aureus.lua" by editing its dropdown's Values array directly. That broke it: the dropdown's
-	-- callback matches the selected string against "Default" to know whether to apply the
-	-- hardcoded theme above, versus treating anything else as a theme FILE to load from disk --
-	-- renaming it made selecting it try to load a file named "Aureus.lua" that never existed, so
-	-- it did nothing. ThemeManager has no public call to rename that entry, and faking a loadable
-	-- custom theme file means matching its save format exactly, which isn't something I can verify
-	-- without its actual source. The gold/obsidian Aureus palette above still applies correctly
-	-- as the built-in theme either way -- it just shows up labeled "Default" in the dropdown.
+	-- NOTE: ThemeManager has no public call to rename its built-in "Default" entry, so the
+	-- gold/obsidian Aureus palette above applies as the built-in theme, labeled "Default".
 end)
 build("Settings (configs)", function()
 	SaveManager:SetLibrary(Library)
@@ -3967,7 +5131,7 @@ build("Settings (re-execute)", function()
 	local credSec = SettingsTab:AddRightGroupbox("Credits")
 	credSec:AddLabel("11phhs Vibecoded this script\240\159\145\128")
 	credSec:AddLabel("11phhsx on discord", true)
-	credSec:AddLabel("(hi im a skid and i love to vibecode this script is opensourced no key system Feel free to use it as much as u want or edit it!)", true)
+	credSec:AddLabel("(this script is opensourced, no key system. feel free to use it as much as u want, or edit it!)", true)
 end)
 
 -- Menu effects: gold dust + background blur, only while the menu is open. Kept light on purpose:
@@ -4113,9 +5277,8 @@ task.spawn(function()
 		task.wait(0.5)
 		if not alive then return end
 		if Library.AccentColor ~= GOLD then applyAureusTheme() end
-		-- Best-effort, selection only (never renames anything this time): if ThemeManager's own
-		-- theme-picker dropdown exists, keep it pointed at "Default" -- the entry SetDefaultTheme
-		-- configured above -- in case something else keeps re-selecting a different one.
+		-- Best-effort, selection only: if ThemeManager's own theme-picker dropdown exists, keep it
+		-- pointed at "Default" -- the entry SetDefaultTheme configured above.
 		pcall(function()
 			for _, o in pairs(Options) do
 				if type(o.Values) == "table" and o.SetValue then
@@ -4194,6 +5357,9 @@ _G.AureusCleanup = function()
 	alive = false
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	pcall(RunService.UnbindFromRenderStep, RunService, unflickBind)
+	pcall(RunService.UnbindFromRenderStep, RunService, FM_LOCK_STEP)
+	pcall(fmCameraOff)
+	pcall(function() game:GetService("ContextActionService"):UnbindAction("AureusPreviewWheel") end)
 	if silentFlickSaved then
 		local c = workspace.CurrentCamera
 		if c then pcall(function() c.CFrame = silentFlickSaved end) end
@@ -4208,6 +5374,7 @@ _G.AureusCleanup = function()
 		if FX.blur then FX.blur:Destroy() end
 		if Silent.musicGui then Silent.musicGui:Destroy() end
 		if Silent.permPopupGui then Silent.permPopupGui:Destroy() end
+		if Silent.espPreviewGui then Silent.espPreviewGui:Destroy() end
 	end)
 	for _, e in pairs(espDraw) do
 		for _, o in pairs(e) do pcall(function() o:Remove() end) end
