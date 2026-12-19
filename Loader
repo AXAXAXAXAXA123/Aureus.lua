@@ -118,7 +118,7 @@ local WINDOW_W, WINDOW_H = 580, 480
 -- Re-execute settings (saved to Aureus/reexec.json): Auto Execute, Stealth Execute, script source.
 local REEXEC_FILE = "Aureus/reexec.json"
 local Reexec = { auto = false, stealth = false,
-	source = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/AXAXAXAXAXA123/Aureus.lua/refs/heads/main/Loader"))()'
+	source = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/AXAXAXAXAXA123/Aureus.lua/refs/heads/main/Loader"))()' }
 Reexec.save = function()
 	pcall(function()
 		if not (writefile and isfolder and makefolder) then return end
