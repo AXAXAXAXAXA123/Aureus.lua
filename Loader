@@ -114,7 +114,7 @@ local WINDOW_TITLE = "Aureus.lua"
 --     fill at 100% (cosmetic only -- sliders still work, the bar just doesn't quite kiss the edge).
 --   * Tab column height = 507px -> the gear/window-fit block below shrinks the columns to the
 --     window and they scroll with the mouse wheel instead of spilling out.
-local WINDOW_W, WINDOW_H = 560, 480
+local WINDOW_W, WINDOW_H = 580, 480
 -- Re-execute settings (saved to Aureus/reexec.json): Auto Execute, Stealth Execute, script source.
 local REEXEC_FILE = "Aureus/reexec.json"
 local Reexec = { auto = false, stealth = false,
@@ -211,6 +211,101 @@ local SettingsTab = Window:AddTab("Settings")
 -- to whichever of these is set, so it ends up in the "Misc" sub-tab beside Silent Aim.
 local SilentMiscSec, SilentBlockedBox
 
+-- Tab icons (all from the Lucide set). Runs right after the tabs exist and before anything else is built, so the only labels
+-- in the window with these names are the tab buttons. Icons use the same gold<->cream shimmer as the
+-- gears (driven from the gear render loop via Window.IconGrads / Window.IconFills), and the buttons are
+-- stretched evenly across the tab row so the last one can never fall outside the window.
+Window.IconGrads, Window.IconFills = {}, {}
+Window.WM = { owner = true, stats = true } -- watermark switches (Settings > Menu)
+;(function()
+	local ICONS = {
+		Legitbot   = "rbxassetid://7733992424", -- locate-fixed (crosshair with a filled center)
+		Visuals    = "rbxassetid://7733774602", -- eye
+		Player     = "rbxassetid://7743875962", -- user
+		Misc       = "rbxassetid://7743868936", -- layers
+		PlayerList = "rbxassetid://7743876054", -- users
+		Settings   = "rbxassetid://7734053495", -- settings
+	}
+	local ICON, GAP = 15, 5
+	if not Window.Holder then return end
+
+	local function mkIcon(parent, id, z)
+		local holder = Instance.new("Frame")
+		holder.BackgroundTransparency = 1
+		holder.Size = UDim2.fromOffset(ICON, ICON)
+		holder.AnchorPoint = Vector2.new(0, 0.5)
+		holder.ZIndex = z
+		holder.Parent = parent
+		local img = Instance.new("ImageLabel")
+		img.BackgroundTransparency = 1
+		img.Image = id
+		img.ImageColor3 = Color3.new(1, 1, 1)
+		img.Size = UDim2.fromScale(1, 1)
+		img.ZIndex = z
+		img.Parent = holder
+		local grad = Instance.new("UIGradient")
+		grad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, GOLD), ColorSequenceKeypoint.new(0.5, CREAM), ColorSequenceKeypoint.new(1, GOLD),
+		})
+		grad.Parent = img
+		table.insert(Window.IconGrads, grad)
+		return holder
+	end
+
+	local entries = {}
+	for _, d in ipairs(Window.Holder:GetDescendants()) do
+		local id = d:IsA("TextLabel") and ICONS[d.Text]
+		local btn = id and d.Parent
+		if btn and btn:IsA("Frame") then
+			ICONS[d.Text] = nil -- each tab once
+			local ok, icon = pcall(mkIcon, btn, id, d.ZIndex)
+			if ok then entries[#entries + 1] = { btn = btn, label = d, icon = icon } end
+		end
+	end
+	if #entries == 0 then return end
+
+	task.spawn(function()
+		local area = entries[1].btn.Parent
+		local t0 = os.clock()
+		while area.AbsoluteSize.X < 50 and os.clock() - t0 < 3 do task.wait() end
+		task.wait()
+		pcall(function()
+			local n = #entries
+			local lay = area:FindFirstChildOfClass("UIListLayout")
+			local pad = lay and lay.Padding.Offset or 0
+			local avail = area.AbsoluteSize.X
+			if avail < 50 then avail = WINDOW_W - 20 end
+			local sumGroup = 0
+			for _, e in ipairs(entries) do
+				local tw = e.label.TextBounds.X
+				if tw < 1 then tw = (Library:GetTextBounds(e.label.Text, Library.Font, e.label.TextSize)) end
+				e.tw = tw
+				sumGroup += ICON + GAP + tw
+			end
+			local margin = math.max((avail - sumGroup - pad * (n - 1)) / (2 * n), 2)
+			local function apply(m)
+				for _, e in ipairs(entries) do
+					local group = ICON + GAP + e.tw
+					e.btn.Size = UDim2.new(0, math.floor(group + m * 2), e.btn.Size.Y.Scale, e.btn.Size.Y.Offset)
+					local x0 = math.floor(m)
+					e.icon.Position = UDim2.new(0, x0, 0.5, -1)
+					e.label.TextXAlignment = Enum.TextXAlignment.Left
+					e.label.Position = UDim2.new(0, x0 + ICON + GAP, e.label.Position.Y.Scale, e.label.Position.Y.Offset)
+					e.label.Size = UDim2.new(1, -(x0 + ICON + GAP), e.label.Size.Y.Scale, e.label.Size.Y.Offset)
+				end
+			end
+			apply(margin)
+			-- measure the real result and tighten if the last tab still reaches past the menu's edge
+			task.wait()
+			local last = entries[n].btn
+			local holder = Window.Holder
+			local limit = holder and (holder.AbsolutePosition.X + holder.AbsoluteSize.X - 12) or math.huge
+			local over = (last.AbsolutePosition.X + last.AbsoluteSize.X) - limit
+			if over > 0 then apply(math.max(margin - over / (2 * n) - 1, 1)) end
+		end)
+	end)
+end)()
+
 ----------------------------------------------------------------
 -- GEAR POPUPS + WINDOW FIT
 -- (must run before any groupbox is built: it wraps LinoriaLib's AddToggle / AddDropdown / AddKeyPicker)
@@ -295,9 +390,27 @@ local SilentMiscSec, SilentBlockedBox
 	end
 
 	local gears = {}
-	local popup, popOwner, popConn
+	local gearSpins = {} -- icon -> { busy = bool }
+	local popup, popOwner, popConn, popCleanup
+	local POP_W = 232
+	local quad = Enum.EasingStyle.Quad
+	local TURN = TweenInfo.new(0.7, Enum.EasingStyle.Cubic, Enum.EasingDirection.InOut)
+
 	local function closePopup()
-		if popup then Library.OpenedFrames[popup] = nil; popup:Destroy(); popup = nil end
+		if popCleanup then for _, f in ipairs(popCleanup) do pcall(f) end popCleanup = nil end
+		local dying = popup
+		if dying then
+			Library.OpenedFrames[dying] = nil
+			popup = nil
+			local sc = dying:FindFirstChildOfClass("UIScale")
+			if sc then
+				local t = TweenService:Create(sc, TweenInfo.new(0.09, quad, Enum.EasingDirection.In), { Scale = 0.94 })
+				t.Completed:Connect(function() dying:Destroy() end)
+				t:Play()
+			else
+				dying:Destroy()
+			end
+		end
 		if popConn then popConn:Disconnect(); popConn = nil end
 		popOwner = nil
 	end
@@ -331,14 +444,21 @@ local SilentMiscSec, SilentBlockedBox
 	local function openPopup(icon, g)
 		closePopup()
 		popOwner = icon
+		popCleanup = {}
 		local order = 0
 		local function nxt() order += 1; return order end
+		local closers = {} -- one dropdown open at a time
 
 		local outer = Library:Create("Frame", {
 			BackgroundColor3 = Color3.new(0, 0, 0), BorderColor3 = Color3.new(0, 0, 0),
-			Size = UDim2.fromOffset(200, 0), AutomaticSize = Enum.AutomaticSize.Y,
-			ZIndex = 60, Active = true, Parent = Library.ScreenGui,
+			Size = UDim2.fromOffset(POP_W, 0), AutomaticSize = Enum.AutomaticSize.Y,
+			AnchorPoint = Vector2.new(1, 0), ZIndex = 60, Active = true, Parent = Library.ScreenGui,
 		})
+		local scale = Instance.new("UIScale")
+		scale.Scale = 0.94
+		scale.Parent = outer
+		TweenService:Create(scale, TweenInfo.new(0.16, quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
 		local inner = Library:Create("Frame", {
 			BackgroundColor3 = Library.BackgroundColor, BorderColor3 = Library.OutlineColor,
 			BorderMode = Enum.BorderMode.Inset, Size = UDim2.new(1, 0, 0, 0),
@@ -346,88 +466,129 @@ local SilentMiscSec, SilentBlockedBox
 		})
 		Library:Create("Frame", { BackgroundColor3 = Library.AccentColor, BorderSizePixel = 0,
 			Size = UDim2.new(1, 0, 0, 2), ZIndex = 63, Parent = outer })
-		Library:Create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = inner })
-		Library:Create("UIPadding", { PaddingTop = UDim.new(0, 7), PaddingBottom = UDim.new(0, 6),
-			PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), Parent = inner })
+		local layout = Library:Create("UIListLayout", { Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder, Parent = inner })
+		Library:Create("UIPadding", { PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 11),
+			PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = inner })
 
-		Library:CreateLabel({ Size = UDim2.new(1, 0, 0, 14), Text = g.title or "Settings", TextSize = 14,
+		Library:CreateLabel({ Size = UDim2.new(1, 0, 0, 15), Text = g.title or "Settings", TextSize = 14,
 			TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
 
-		-- keybind first, same as the old toggle row
+		-- one row: dim caption on the left, a compact control button on the right
+		local function makeRow(captionText)
+			local row = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
+			Library:Create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = row })
+			local head = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 22),
+				LayoutOrder = 1, ZIndex = 62, Parent = row })
+			local cap = Library:CreateLabel({ Size = UDim2.new(1, -98, 1, 0), Text = captionText, TextSize = 13,
+				TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 63, Parent = head })
+			cap.TextTransparency = 0.3
+			local btn = Library:Create("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0),
+				Size = UDim2.fromOffset(94, 22), BackgroundColor3 = Library.MainColor, BorderColor3 = Library.OutlineColor,
+				AutoButtonColor = false, Font = Library.Font, TextSize = 13, TextColor3 = Library.FontColor,
+				TextTruncate = Enum.TextTruncate.AtEnd, Text = "", ZIndex = 63, Parent = head })
+			Library:Create("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), Parent = btn })
+			local lit = false
+			btn.MouseEnter:Connect(function() btn.BorderColor3 = Library.AccentColor end)
+			btn.MouseLeave:Connect(function() if not lit then btn.BorderColor3 = Library.OutlineColor end end)
+			return row, btn, function(v)
+				lit = v
+				btn.BorderColor3 = v and Library.AccentColor or Library.OutlineColor
+			end
+		end
+
+		-- keybind
 		local ko = g.key and Options[g.key]
 		if ko then
-			local row = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 20),
-				LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
-			Library:CreateLabel({ Size = UDim2.new(0.5, 0, 1, 0), Text = "Keybind", TextSize = 14,
-				TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 63, Parent = row })
-			local kb = Library:Create("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0),
-				Size = UDim2.new(0.5, 0, 1, 0), BackgroundColor3 = Library.MainColor, BorderColor3 = Library.OutlineColor,
-				AutoButtonColor = false, Font = Library.Font, TextSize = 13, TextColor3 = Library.FontColor,
-				Text = "[" .. tostring(ko.Value) .. "]", ZIndex = 63, Parent = row })
-			local listening = false
+			local _, kb, light = makeRow("Keybind")
+			kb.Text = tostring(ko.Value)
+			local listening, lc = false, nil
+			table.insert(popCleanup, function() if lc then lc:Disconnect() end end)
 			kb.MouseButton1Click:Connect(function()
 				if listening then return end
 				listening = true
-				kb.Text = "[...]"
-				local c
-				c = UIS.InputBegan:Connect(function(i)
+				kb.Text = "..."
+				kb.TextColor3 = Library.AccentColor
+				light(true)
+				lc = UIS.InputBegan:Connect(function(i)
 					local k
 					if i.UserInputType == Enum.UserInputType.Keyboard then
 						k = (i.KeyCode == Enum.KeyCode.Escape) and "None" or i.KeyCode.Name
 					elseif i.UserInputType == Enum.UserInputType.MouseButton2 then k = "MB2"
 					elseif i.UserInputType == Enum.UserInputType.MouseButton3 then k = "MB3"
 					else return end
-					c:Disconnect()
+					lc:Disconnect(); lc = nil
 					listening = false
 					pcall(function() ko:SetValue({ k, ko.Mode or "Always" }) end)
-					kb.Text = "[" .. k .. "]"
+					kb.Text = k
+					kb.TextColor3 = Library.FontColor
+					light(false)
 					Library:AttemptSave()
 				end)
 			end)
 		end
 
+		-- dropdowns
 		for _, id in ipairs(g.drops or {}) do
 			local o = Options[id]
 			if o then
-				local row = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0),
-					AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
-				Library:Create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = row })
-				Library:CreateLabel({ Size = UDim2.new(1, 0, 0, 14), Text = DROPTEXT[id] or id, TextSize = 13,
-					TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1, ZIndex = 63, Parent = row })
-				local btn = Library:Create("TextButton", { Size = UDim2.new(1, 0, 0, 20), BackgroundColor3 = Library.MainColor,
-					BorderColor3 = Library.OutlineColor, AutoButtonColor = false, Font = Library.Font, TextSize = 13,
-					TextColor3 = Library.FontColor, TextXAlignment = Enum.TextXAlignment.Left,
-					TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 2, ZIndex = 63, Parent = row })
-				Library:Create("UIPadding", { PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), Parent = btn })
+				local row, btn, light = makeRow(DROPTEXT[id] or id)
 				local count = #o.Values
-				local list = Library:Create("ScrollingFrame", { Size = UDim2.new(1, 0, 0, math.min(count, 7) * 18),
-					CanvasSize = UDim2.fromOffset(0, count * 18), ScrollBarThickness = 3,
+				local fullH = math.min(count, 6) * 22
+				local list = Library:Create("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 0),
+					CanvasSize = UDim2.fromOffset(0, count * 22), ScrollBarThickness = 2, BorderSizePixel = 1,
 					ScrollBarImageColor3 = Library.AccentColor, BackgroundColor3 = Library.MainColor,
-					BorderColor3 = Library.OutlineColor, Visible = false, LayoutOrder = 3, ZIndex = 64, Parent = row })
+					BorderColor3 = Library.OutlineColor, Visible = false, LayoutOrder = 2, ZIndex = 64, Parent = row })
 				Library:Create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
+
 				local items = {}
 				local function refresh()
 					btn.Text = valueText(o)
-					for name, b in pairs(items) do
+					for name, it in pairs(items) do
 						local on
-						if o.Multi then on = o.Value[name] else on = (o.Value == name) end
-						b.TextColor3 = on and Library.AccentColor or Library.FontColor
+						if o.Multi then on = o.Value[name] == true else on = (o.Value == name) end
+						it.btn.TextColor3 = on and Library.AccentColor or Library.FontColor
+						it.bar.Visible = on
 					end
 				end
+				local isOpen = false
+				local function setOpen(v)
+					if v == isOpen then return end
+					isOpen = v
+					light(v)
+					if v then
+						list.Size = UDim2.new(1, 0, 0, 0)
+						list.Visible = true
+						TweenService:Create(list, TweenInfo.new(0.15, quad, Enum.EasingDirection.Out), { Size = UDim2.new(1, 0, 0, fullH) }):Play()
+					else
+						local t = TweenService:Create(list, TweenInfo.new(0.1, quad, Enum.EasingDirection.Out), { Size = UDim2.new(1, 0, 0, 0) })
+						t.Completed:Connect(function() if not isOpen then list.Visible = false end end)
+						t:Play()
+					end
+				end
+				closers[#closers + 1] = function() setOpen(false) end
+
 				for i, name in ipairs(o.Values) do
-					local b = Library:Create("TextButton", { Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1,
-						BorderSizePixel = 0, AutoButtonColor = false, Font = Library.Font, TextSize = 13,
+					local b = Library:Create("TextButton", { Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = Library.AccentColor,
+						BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Font = Library.Font, TextSize = 13,
 						TextXAlignment = Enum.TextXAlignment.Left, Text = name, TextColor3 = Library.FontColor,
 						LayoutOrder = i, ZIndex = 65, Parent = list })
-					Library:Create("UIPadding", { PaddingLeft = UDim.new(0, 5), Parent = b })
+					Library:Create("UIPadding", { PaddingLeft = UDim.new(0, 9), Parent = b })
+					local bar = Library:Create("Frame", { BackgroundColor3 = Library.AccentColor, BorderSizePixel = 0,
+						Size = UDim2.new(0, 2, 1, 0), Position = UDim2.fromOffset(-9, 0), Visible = false, ZIndex = 66, Parent = b })
+					b.MouseEnter:Connect(function() b.BackgroundTransparency = 0.88 end)
+					b.MouseLeave:Connect(function() b.BackgroundTransparency = 1 end)
 					b.MouseButton1Click:Connect(function()
 						pick(o, name)
-						if not o.Multi then list.Visible = false end
+						if not o.Multi then setOpen(false) end
 						refresh()
 					end)
-					items[name] = b
+					items[name] = { btn = b, bar = bar }
 				end
-				btn.MouseButton1Click:Connect(function() list.Visible = not list.Visible end)
+				btn.MouseButton1Click:Connect(function()
+					if not isOpen then for _, c in ipairs(closers) do c() end end
+					setOpen(not isOpen)
+				end)
 				refresh()
 			end
 		end
@@ -436,12 +597,14 @@ local SilentMiscSec, SilentBlockedBox
 		Library.OpenedFrames[outer] = true
 		local ap = icon.AbsolutePosition
 		local scr = Library.ScreenGui.AbsoluteSize
-		outer.Position = UDim2.fromOffset(math.clamp(ap.X + 14 - 200, 4, math.max(scr.X - 204, 4)), ap.Y + 16)
+		local px = math.clamp(ap.X + 14, POP_W + 4, math.max(scr.X - 4, POP_W + 4))
+		outer.Position = UDim2.fromOffset(px, ap.Y + 18)
 		task.defer(function()
 			if popup ~= outer then return end
-			local h = outer.AbsoluteSize.Y
-			if ap.Y + 16 + h > scr.Y - 4 then
-				outer.Position = UDim2.fromOffset(outer.Position.X.Offset, math.max(ap.Y - h - 2, 4))
+			local h = layout.AbsoluteContentSize.Y + 25
+			if ap.Y + 18 + h > scr.Y - 4 then -- no room below: open upward
+				outer.AnchorPoint = Vector2.new(1, 1)
+				outer.Position = UDim2.fromOffset(px, math.max(ap.Y - 2, h + 4))
 			end
 		end)
 		popConn = UIS.InputBegan:Connect(function(i)
@@ -451,27 +614,66 @@ local SilentMiscSec, SilentBlockedBox
 		end)
 	end
 
+	-- Gear hover: one full 360 turn to the right, easing in and out. It ends exactly where it
+	-- started (rotation reset to 0), and won't start another turn until this one has finished.
+	local function turnGear(icon)
+		local s = gearSpins[icon]
+		if not s or s.busy then return end
+		s.busy = true
+		icon.Rotation = 0
+		local t = TweenService:Create(icon, TURN, { Rotation = 360 })
+		t.Completed:Connect(function()
+			icon.Rotation = 0
+			s.busy = false
+		end)
+		t:Play()
+	end
+
 	local function attachGear(t, g)
+		local bg = Instance.new("Frame")
+		bg.BackgroundColor3 = Library.MainColor
+		bg.BorderSizePixel = 0
+		bg.Size = UDim2.fromOffset(17, 17)
+		bg.AnchorPoint = Vector2.new(0.5, 0.5)
+		bg.Position = UDim2.fromScale(0.5, 0.5)
+		bg.LayoutOrder = 100
+		bg.ZIndex = 8
+		bg.Parent = t.TextLabel
+		local bgCorner = Instance.new("UICorner")
+		bgCorner.CornerRadius = UDim.new(0, 4)
+		bgCorner.Parent = bg
+		pcall(function() Library:AddToRegistry(bg, { BackgroundColor3 = "MainColor" }) end)
+
 		local icon = Instance.new("ImageLabel")
 		icon.BackgroundTransparency = 1
 		icon.Image = "rbxassetid://7734053495" -- lucide "settings"
 		icon.ImageColor3 = Color3.new(1, 1, 1)
 		icon.Size = UDim2.fromOffset(13, 13)
-		icon.LayoutOrder = 100
+		icon.AnchorPoint = Vector2.new(0.5, 0.5)
+		icon.Position = UDim2.fromScale(0.5, 0.5)
 		icon.ZIndex = 9
-		icon.Parent = t.TextLabel
+		icon.Parent = bg
 		local grad = Instance.new("UIGradient")
 		grad.Color = ColorSequence.new({
 			ColorSequenceKeypoint.new(0, GOLD), ColorSequenceKeypoint.new(0.5, CREAM), ColorSequenceKeypoint.new(1, GOLD),
 		})
 		grad.Parent = icon
 		gears[#gears + 1] = grad
+		gearSpins[icon] = { busy = false }
+
 		local hit = Instance.new("TextButton")
 		hit.BackgroundTransparency = 1
 		hit.Text = ""
 		hit.Size = UDim2.fromScale(1, 1)
 		hit.ZIndex = 10
 		hit.Parent = icon
+		hit.MouseEnter:Connect(function()
+			turnGear(icon)
+			TweenService:Create(bg, TweenInfo.new(0.15, quad, Enum.EasingDirection.Out), { BackgroundColor3 = Library.OutlineColor }):Play()
+		end)
+		hit.MouseLeave:Connect(function()
+			TweenService:Create(bg, TweenInfo.new(0.2, quad, Enum.EasingDirection.Out), { BackgroundColor3 = Library.MainColor }):Play()
+		end)
 		hit.MouseButton1Click:Connect(function()
 			if popup and popOwner == icon then closePopup() else openPopup(icon, g) end
 		end)
@@ -485,12 +687,21 @@ local SilentMiscSec, SilentBlockedBox
 		return t
 	end
 
-	Library:GiveSignal(RunService.RenderStepped:Connect(function()
+	local shimmerAcc = 0
+	Library:GiveSignal(RunService.RenderStepped:Connect(function(dt)
+		local holder = Window.Holder
+		if popup then
+			if (holder and not holder.Visible) or (popOwner and not shown(popOwner)) then closePopup() end
+		end
+		-- the gold shimmer: 30 updates/second, and nothing at all while the menu is closed
+		shimmerAcc += dt
+		if shimmerAcc < 1 / 30 then return end
+		shimmerAcc = 0
+		if not (holder and holder.Visible) then return end
 		local off = Vector2.new(((os.clock() * 0.35) % 2) - 1, 0)
 		for _, gr in ipairs(gears) do if gr.Parent then gr.Offset = off end end
-		if popup then
-			local holder = Window.Holder
-			if (holder and not holder.Visible) or (popOwner and not shown(popOwner)) then closePopup() end
+		if Window.IconGrads then
+			for _, gr in ipairs(Window.IconGrads) do if gr.Parent then gr.Offset = off end end
 		end
 	end))
 end)()
@@ -526,76 +737,96 @@ end)()
 
 	local holder = Window.Holder
 	if not holder then return end
-	-- Child of the window itself: it moves with it for free (no per-frame position sync), and is
-	-- fully opaque at the peak so nothing of the menu shows through.
-	local overlay = Library:Create("Frame", {
-		BackgroundColor3 = WHITE, BackgroundTransparency = 1, BorderSizePixel = 0,
-		Size = UDim2.fromScale(1, 1), Visible = false, Active = false, ZIndex = 300, Parent = holder,
-	})
-	-- a soft diagonal blend of close shades (cool charcoal -> panel -> a hint of bronze); the frame is
-	-- white so these are the real colours, not darkened by the gradient
-	local grad = Library:Create("UIGradient", {
-		Color = ColorSequence.new({
-			ColorSequenceKeypoint.new(0, Color3.fromRGB(38, 37, 43)),
-			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(27, 26, 31)),
-			ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 35, 30)),
-		}),
-		Rotation = 125, Parent = overlay,
-	})
-	local img = Library:Create("ImageLabel", {
-		BackgroundTransparency = 1, ImageTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.46), Size = UDim2.fromScale(0.9, 0.9),
-		ScaleType = Enum.ScaleType.Fit, ZIndex = 301, Parent = overlay,
-	})
-	local scale = Instance.new("UIScale")
-	scale.Scale = 0.94
-	scale.Parent = img
-	local ready, shown, lastMove = false, false, 0
+	-- Shared logo overlay: every panel (menu, ESP preview, music panel) gets its own copy, built by
+	-- L.make(host), so they all look the same when they move. L.on is the Settings toggle.
+	local L = { on = true, asset = nil, list = {}, followers = {} }
+	Window.Logo = L
 	local EASE_IN  = TweenInfo.new(0.16, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
 	local EASE_OUT = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-	-- slow looping drift of the colour blend (engine-side tweens: no per-frame script work)
-	local driftA = TweenService:Create(grad, TweenInfo.new(4.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Offset = Vector2.new(0.35, 0) })
-	local driftB = TweenService:Create(grad, TweenInfo.new(7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Rotation = 165 })
-	local function driftStart()
-		grad.Offset, grad.Rotation = Vector2.new(-0.35, 0), 125
-		driftA:Play(); driftB:Play()
-	end
-	local function driftStop() driftA:Cancel(); driftB:Cancel() end
 	local EASE_SCALE = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-	local outTween
-
 	local function play(inst, info, props) TweenService:Create(inst, info, props):Play() end
 
-	local function idleWatch()
-		task.spawn(function()
-			-- only runs while the logo is up; checks 10x/second instead of every frame
-			while alive and shown do
-				task.wait(0.05)
-				if os.clock() - lastMove > 0.15 and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
-					break
+	L.make = function(host)
+		-- Child of the panel itself: it moves with it for free, and is fully opaque at the peak.
+		local overlay = Library:Create("Frame", {
+			BackgroundColor3 = WHITE, BackgroundTransparency = 1, BorderSizePixel = 0,
+			Size = UDim2.fromScale(1, 1), Visible = false, Active = false, ZIndex = 300, Parent = host,
+		})
+		local grad = Library:Create("UIGradient", {
+			Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(38, 37, 43)),
+				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(27, 26, 31)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 35, 30)),
+			}),
+			Rotation = 125, Parent = overlay,
+		})
+		local img = Library:Create("ImageLabel", {
+			BackgroundTransparency = 1, ImageTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.46), Size = UDim2.fromScale(0.9, 0.9),
+			ScaleType = Enum.ScaleType.Fit, ZIndex = 301, Parent = overlay,
+		})
+		local scale = Instance.new("UIScale")
+		scale.Scale = 0.94
+		scale.Parent = img
+		local o = { img = img }
+		local shown, lastMove, outTween = false, 0, nil
+		local driftA = TweenService:Create(grad, TweenInfo.new(4.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Offset = Vector2.new(0.35, 0) })
+		local driftB = TweenService:Create(grad, TweenInfo.new(7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), { Rotation = 165 })
+		local function driftStart()
+			grad.Offset, grad.Rotation = Vector2.new(-0.35, 0), 125
+			driftA:Play(); driftB:Play()
+		end
+		local function driftStop() driftA:Cancel(); driftB:Cancel() end
+
+		local function idleWatch()
+			task.spawn(function()
+				while alive and shown do
+					task.wait(0.05)
+					if os.clock() - lastMove > 0.15 and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+						break
+					end
 				end
-			end
-			if not shown then return end
-			shown = false
-			play(img, EASE_OUT, { ImageTransparency = 1 })
-			play(scale, EASE_OUT, { Scale = 0.94 })
-			local t = TweenService:Create(overlay, EASE_OUT, { BackgroundTransparency = 1 })
-			outTween = t
-			t.Completed:Connect(function()
-				if outTween == t and not shown then overlay.Visible = false; driftStop() end
+				if not shown then return end
+				shown = false
+				play(img, EASE_OUT, { ImageTransparency = 1 })
+				play(scale, EASE_OUT, { Scale = 0.94 })
+				local t = TweenService:Create(overlay, EASE_OUT, { BackgroundTransparency = 1 })
+				outTween = t
+				t.Completed:Connect(function()
+					if outTween == t and not shown then overlay.Visible = false; driftStop() end
+				end)
+				t:Play()
 			end)
-			t:Play()
-		end)
+		end
+		local function fadeIn()
+			shown = true
+			overlay.Visible = true
+			driftStart()
+			play(overlay, EASE_IN, { BackgroundTransparency = 0 })
+			play(img, EASE_IN, { ImageTransparency = 0 })
+			play(scale, EASE_SCALE, { Scale = 1 })
+			idleWatch()
+		end
+		-- call this whenever the panel moves
+		o.ping = function()
+			if not (L.on and L.asset) then return end
+			lastMove = os.clock()
+			if not shown then fadeIn() end
+		end
+		o.reset = function()
+			if shown then return end
+			overlay.Visible = false
+			driftStop()
+			overlay.BackgroundTransparency, img.ImageTransparency = 1, 1
+			scale.Scale = 0.94
+		end
+		o.hide = function() shown = false; o.reset() end
+		if L.asset then img.Image = L.asset end
+		table.insert(L.list, o)
+		return o
 	end
-	local function fadeIn()
-		shown = true
-		overlay.Visible = true
-		driftStart()
-		play(overlay, EASE_IN, { BackgroundTransparency = 0 })
-		play(img, EASE_IN, { ImageTransparency = 0 })
-		play(scale, EASE_SCALE, { Scale = 1 })
-		idleWatch()
-	end
+
+	local mainO = L.make(holder)
 
 	task.spawn(function()
 		local path, err = ensureLogo()
@@ -603,30 +834,21 @@ end)()
 		if type(getcustomasset) ~= "function" then warn("[Aureus] logo: getcustomasset unavailable") return end
 		local ok, asset = pcall(getcustomasset, path)
 		if not (ok and asset) then warn("[Aureus] logo: couldn't load " .. path) return end
-		img.Image = asset
-		pcall(function() game:GetService("ContentProvider"):PreloadAsync({ img }) end) -- no hitch on the first drag
-		ready = true
+		for _, o in ipairs(L.list) do o.img.Image = asset end
+		pcall(function() game:GetService("ContentProvider"):PreloadAsync({ mainO.img }) end) -- no hitch on the first drag
+		L.asset = asset
 	end)
 
 	-- the menu only ever changes Position while it is being dragged: this handler just stamps a time
 	connect(holder:GetPropertyChangedSignal("Position"), function()
-		if not ready then return end
-		lastMove = os.clock()
-		if not shown then fadeIn() end
+		mainO.ping()
+		for _, f in ipairs(L.followers) do pcall(f) end -- panels docked to the menu move with it
 	end)
-	local function resetOverlay()
-		if shown then return end
-		overlay.Visible = false
-		driftStop()
-		overlay.BackgroundTransparency, img.ImageTransparency = 1, 1
-		scale.Scale = 0.94
-	end
 	connect(holder:GetPropertyChangedSignal("Visible"), function()
 		-- LinoriaLib's open/close fade tweens every descendant of the window, so put the overlay back
 		-- to hidden both when the menu closes and once the open fade has finished
-		if not holder.Visible then shown = false end
-		resetOverlay()
-		if holder.Visible then task.delay(0.35, resetOverlay) end
+		if not holder.Visible then mainO.hide() else mainO.reset() end
+		if holder.Visible then task.delay(0.35, mainO.reset) end
 	end)
 end)()
 
@@ -771,23 +993,45 @@ local function GunKind(name)
 	end
 	return nil
 end
+-- "Dead" for every Dead Check in the script: zero health, or a knocked / downed state. Da Hood style
+-- games keep a knocked player alive with BodyEffects.K.O set, other games use similar flags (a
+-- BoolValue under BodyEffects, or an attribute on the character), so all the common ones count.
+local KNOCK_FLAGS = { "K.O", "KO", "Knocked", "KnockedOut", "Downed", "Down", "Dead" }
 local function isDead(p)
 	local char = p.Character
 	if not char then return true end
 	local hum = char:FindFirstChildWhichIsA("Humanoid")
 	if not hum or hum.Health <= 0 then return true end
 	local be = char:FindFirstChild("BodyEffects")
-	if be then
-		local ko = be:FindFirstChild("K.O")
-		if ko and ko.Value then return true end
+	for _, name in ipairs(KNOCK_FLAGS) do
+		local v = be and be:FindFirstChild(name)
+		if v and v:IsA("BoolValue") and v.Value then return true end
+		local a = char:GetAttribute(name)
+		if a == true then return true end
 	end
 	return false
 end
-local function isGrabbed(char)
-	local be = char and char:FindFirstChild("BodyEffects")
-	local g = be and be:FindFirstChild("Grabbed")
-	if g and g:IsA("BoolValue") and g.Value == true then return true end
-	return char and char:FindFirstChild("GRABBING_CONSTRAINT", true) ~= nil
+local isGrabbed
+do
+	-- Cached for 0.2s per character: the recursive GRABBING_CONSTRAINT search is expensive and this
+	-- gets asked about every player many times a second.
+	local cache = setmetatable({}, { __mode = "k" })
+	isGrabbed = function(char)
+		if not char then return false end
+		local now = os.clock()
+		local c = cache[char]
+		if c and now - c.t < 0.2 then return c.v end
+		local v
+		local be = char:FindFirstChild("BodyEffects")
+		local g = be and be:FindFirstChild("Grabbed")
+		if g and g:IsA("BoolValue") and g.Value == true then
+			v = true
+		else
+			v = char:FindFirstChild("GRABBING_CONSTRAINT", true) ~= nil
+		end
+		if c then c.t, c.v = now, v else cache[char] = { t = now, v = v } end
+		return v
+	end
 end
 local function getCrewId(player)
 	local df   = player:FindFirstChild("DataFolder")
@@ -808,9 +1052,13 @@ local PART_NAMES = {
 	"Left Arm", "Right Arm", "Left Leg", "Right Leg",
 }
 local SILENT_PART_NAMES = { "Closest", table.unpack(PART_NAMES) }
-local function sendAim(pos)
-	local ev = RS:FindFirstChild("MainEvent")
-	if ev then pcall(ev.FireServer, ev, "UpdateMousePos", pos) end
+local sendAim
+do
+	local ev
+	sendAim = function(pos)
+		if not (ev and ev.Parent) then ev = RS:FindFirstChild("MainEvent") end
+		if ev then pcall(ev.FireServer, ev, "UpdateMousePos", pos) end
+	end
 end
 local function holdingGun()
 	local ch = LP.Character
@@ -1069,8 +1317,8 @@ end
 
 build("Legitbot", function()
 	local tabbox = LegitbotTab:AddLeftTabbox()
-	local trigSec = tabbox:AddTab("Triggerbot")
 	local aimSec  = tabbox:AddTab("Aimbot")
+	local trigSec = tabbox:AddTab("Triggerbot")
 
 	-- Section titles inside a tab: a divider line plus a heading label.
 	local function divider(box)
@@ -1515,12 +1763,24 @@ end)
 ----------------------------------------------------------------
 -- HITBOX EXPANDER ENGINE (settings live in Silent.hbx; UI is in Silent Aim > Misc)
 ----------------------------------------------------------------
+-- Grab fix. The glitch was never the size itself: Roblox's Humanoid flips every character's
+-- HumanoidRootPart back to CanCollide = true each physics step, so an expanded HRP became a big
+-- solid box that your own character ran into (and that fought the grab weld). Now:
+--  * every expanded HRP gets NoCollisionConstraints against your own parts, which physics
+--    actually respects (CanCollide gets overwritten, constraints don't), so you can walk, carry
+--    and grab straight through the expanded hitbox at any distance
+--  * only a player who is actually in a grab (or standing at your grab while you are in one) is
+--    put back to normal size for COOLDOWN seconds, instead of switching the whole expander off
+--    whenever anyone is nearby or any grab happens anywhere
 local function __iife()
-	local orig = setmetatable({}, { __mode = "k" })
+	local orig = setmetatable({}, { __mode = "k" }) -- hrp -> { size, collide }
 	local boxes = setmetatable({}, { __mode = "k" })
+	local nocol = setmetatable({}, { __mode = "k" }) -- hrp -> { [localPart] = NoCollisionConstraint }
+	local grabUntil = setmetatable({}, { __mode = "k" }) -- hrp -> time until which it stays normal size
+	local COOLDOWN = 0.6
+	local GRAB_REACH = 20
 	-- A BoxHandleAdornment with a high transparency reads as a thin, semi-transparent shell
-	-- around the hitbox -- the same visual language as a Roblox forcefield bubble -- instead of
-	-- the old SelectionBox's thick, bright white/gold wireframe.
+	-- around the hitbox -- the same visual language as a Roblox forcefield bubble.
 	local function mkShell()
 		local a = Instance.new("BoxHandleAdornment")
 		a.AlwaysOnTop = false
@@ -1529,54 +1789,107 @@ local function __iife()
 		a.Color3 = Silent.hbx.color
 		return a
 	end
+	local function dropNoCollide(hrp)
+		local t = nocol[hrp]
+		if t then for _, c in pairs(t) do pcall(function() c:Destroy() end) end end
+		nocol[hrp] = nil
+	end
+	-- keeps one constraint per (your part, their HRP); rebuilds after you respawn
+	local function syncNoCollide(hrp)
+		local lch = LP.Character
+		if not lch then return end
+		local t = nocol[hrp]
+		if not t then t = {}; nocol[hrp] = t end
+		for part, c in pairs(t) do
+			if part.Parent ~= lch or not c.Parent then
+				pcall(function() c:Destroy() end)
+				t[part] = nil
+			end
+		end
+		for _, part in ipairs(lch:GetChildren()) do
+			-- only the parts that can really collide (root, head, torso pieces, anything solid):
+			-- far fewer constraints than one per body part
+			if part:IsA("BasePart") and not t[part] and (part.CanCollide or part.Name == "HumanoidRootPart"
+				or part.Name == "Head" or part.Name == "Torso" or part.Name == "UpperTorso" or part.Name == "LowerTorso") then
+				local c = Instance.new("NoCollisionConstraint")
+				c.Part0, c.Part1 = part, hrp
+				c.Parent = hrp
+				t[part] = c
+			end
+		end
+	end
 	local function restore(hrp)
 		local o = orig[hrp]
-		if o and hrp.Parent then hrp.Size = o end
+		if o and hrp.Parent then
+			hrp.Size = o.size
+			hrp.CanCollide = o.collide
+		end
 		orig[hrp] = nil
+		dropNoCollide(hrp)
 		local b = boxes[hrp]
 		if b then b:Destroy(); boxes[hrp] = nil end
 	end
+	Silent.hbxRestore = function() for hrp in pairs(orig) do restore(hrp) end end
+
 	local acc = 0
+	local ncInfo = setmetatable({}, { __mode = "k" }) -- hrp -> { char = your character, t = last sync }
+	-- The whole expander runs 20 times a second (it used to touch every player every frame).
 	connect(RunService.Heartbeat, function(dt)
 		local hbx = Silent.hbx
 		if not hbx.enabled then
 			if next(orig) ~= nil then for hrp in pairs(orig) do restore(hrp) end end
 			return
 		end
-		-- Resizing is cheap and needs to stay responsive; the color/shell refresh is the part
-		-- that can be throttled, so it only runs 10x/second instead of every Heartbeat.
 		acc += dt
-		local tick = acc >= 0.1
-		if tick then acc = 0 end
+		if acc < 0.05 then return end
+		acc = 0
+		local now = os.clock()
+		local lch = LP.Character
+		local lroot = localRootPos()
+		local lgrab = lch ~= nil and isGrabbed(lch)
 		for _, p in ipairs(Players:GetPlayers()) do
 			if p ~= LP then
 				local ch = p.Character
 				local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-				if hrp and isGrabbed(ch) then
-					-- A grab attaches a weld/constraint straight to this HumanoidRootPart; resizing
-					-- it out from under that weld every frame is what fought the grab's own physics
-					-- and made movement feel throttled while carrying them. Put it back and leave it
-					-- alone for as long as the grab holds.
-					restore(hrp)
-				elseif hrp then
-					if not orig[hrp] then orig[hrp] = hrp.Size end
-					local want = orig[hrp] + Vector3.new(hbx.x, hbx.y, hbx.z) * 2
-					if hrp.Size ~= want then hrp.Size = want end
-					if hbx.visualize then
-						local b = boxes[hrp]
-						if not b then
-							b = mkShell()
-							b.Adornee = hrp
-							b.Parent = hrp
-							boxes[hrp] = b
+				if hrp then
+					local busy = isGrabbed(ch)
+					if not busy and lgrab and lroot and (hrp.Position - lroot).Magnitude < GRAB_REACH then busy = true end
+					if busy then grabUntil[hrp] = now + COOLDOWN end
+					if now < (grabUntil[hrp] or 0) then
+						if orig[hrp] then restore(hrp); ncInfo[hrp] = nil end
+					else
+						local o = orig[hrp]
+						if not o then
+							o = { size = hrp.Size, collide = hrp.CanCollide }
+							orig[hrp] = o
 						end
-						if tick then
-							b.Size = want
+						-- constraint upkeep only when you respawn or once a second, not every tick
+						local ni = ncInfo[hrp]
+						if not ni then
+							ni = { char = lch, t = 0 }
+							ncInfo[hrp] = ni
+						end
+						if ni.char ~= lch or now - ni.t > 1 then
+							ni.char, ni.t = lch, now
+							syncNoCollide(hrp)
+						end
+						local want = o.size + Vector3.new(hbx.x, hbx.y, hbx.z) * 2
+						if hrp.Size ~= want then hrp.Size = want end
+						if hrp.CanCollide then hrp.CanCollide = false end
+						if hbx.visualize then
+							local b = boxes[hrp]
+							if not b then
+								b = mkShell()
+								b.Adornee = hrp
+								b.Parent = hrp
+								boxes[hrp] = b
+							end
+							if b.Size ~= want then b.Size = want end
 							if b.Color3 ~= hbx.color then b.Color3 = hbx.color end
+						elseif boxes[hrp] then
+							boxes[hrp]:Destroy()
+							boxes[hrp] = nil
 						end
-					elseif boxes[hrp] then
-						boxes[hrp]:Destroy()
-						boxes[hrp] = nil
 					end
 				end
 			end
@@ -1624,17 +1937,15 @@ end __iife()
 ----------------------------------------------------------------
 -- PLAYER TAB: FAKE MACRO
 ----------------------------------------------------------------
--- Legit-movement speed macro: hold the bind key (Toggle/Hold/Always like everything else), hold
--- S, and have any item out. While all three hold, it dashes you forward along your camera's flat
--- look direction and drops you into real first-person (CameraMode.LockFirstPerson) for as long as
--- it's active, restoring whatever camera mode you were in the instant it drops. Weapon Check
--- blocks it the instant you're holding one of the guns Triggerbot recognizes (trigWeaponClass /
--- GunKind), same weapon list as the rest of the menu.
-local FM = { speed = 350, weaponCheck = true, needItem = false }
+-- Legit-movement speed macro: hold the bind key (Toggle/Hold/Always like everything else) and hold
+-- S. It only works while you're in first person or shift lock, and it no longer touches your
+-- camera. While it runs it dashes you forward along your camera's flat look direction (frozen in
+-- the air), keeps your character turned the way you're actually travelling, and keeps you at your
+-- normal standing height so you can't sink into the ground. Weapon Check blocks it the instant
+-- you're holding one of the guns Triggerbot recognizes (trigWeaponClass / GunKind).
+local FM = { speed = 350, weaponCheck = true, needItem = false,
+	on = false, char = nil, ws = nil, ar = nil, dir = nil, stand = nil }
 local FMBind = newBinding("X", "Hold", "fakemacro_key")
-local FM_prevCamMode = nil
-local FM_airLocked = false
-local FM_airRot = nil
 
 local function heldWeaponIsTrigger()
 	local char = LP.Character
@@ -1642,103 +1953,103 @@ local function heldWeaponIsTrigger()
 	if not tool then return false end
 	return trigWeaponClass() ~= nil or GunKind(tool.Name) ~= nil
 end
+-- first person (camera sitting in the head) or shift lock (mouse locked to the center)
+local function fmViewOk()
+	local cam = workspace.CurrentCamera
+	if not cam then return false end
+	if UIS.MouseBehavior == Enum.MouseBehavior.LockCenter then return true end
+	local head = LP.Character and LP.Character:FindFirstChild("Head")
+	return head ~= nil and (cam.CFrame.Position - head.Position).Magnitude < 1.5
+end
 local function fakeMacroActive()
 	if not FMBind:IsActive() then return false end
 	if UIS:GetFocusedTextBox() then return false end
 	if not UIS:IsKeyDown(Enum.KeyCode.S) then return false end
+	if not fmViewOk() then return false end
 	if FM.needItem and not holdingGun() then return false end -- optional: only works with any tool equipped
 	if FM.weaponCheck and heldWeaponIsTrigger() then return false end
 	return true
 end
--- Fake Macro runs on the Humanoid's own WalkSpeed (no CFrame movement). While active:
---  * WalkSpeed = the Speed slider, re-asserted every frame (and restored when the macro drops)
---  * the Humanoid is told to walk along a direction that is refreshed from your camera ONLY while
---    you are on the ground; in the air the camera turns freely but the direction stays frozen
---  * first person is forced: CameraMode + zoom distance + the camera is placed at your head after
---    the camera script runs, and your head/accessories are hidden locally so nothing blocks the view
-local FM_prevZoom, FM_origWS, FM_dir = nil, nil, nil
-local function fmHideHead(char, v)
-	for _, d in ipairs(char:GetChildren()) do
-		if d.Name == "Head" and d:IsA("BasePart") then
-			d.LocalTransparencyModifier = v
-		elseif d:IsA("Accessory") then
-			local h = d:FindFirstChild("Handle")
-			if h and h:IsA("BasePart") then h.LocalTransparencyModifier = v end
+
+local function fmOn(hum, char)
+	if FM.on then return end
+	FM.on, FM.char = true, char
+	FM.ws, FM.ar, FM.stand = hum.WalkSpeed, hum.AutoRotate, nil
+end
+local function fmOff()
+	if not FM.on then return end
+	local hum = FM.char and FM.char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		pcall(function()
+			if FM.ws then hum.WalkSpeed = FM.ws end
+			if FM.ar ~= nil then hum.AutoRotate = FM.ar end
+		end)
+	end
+	FM.on, FM.char, FM.ws, FM.ar, FM.dir, FM.stand = false, nil, nil, nil, nil, nil
+end
+
+-- Runs every frame while the macro is engaged (see the bind below).
+local function fmDrive(hum, root)
+	if hum.WalkSpeed ~= FM.speed then hum.WalkSpeed = FM.speed end
+	if hum.AutoRotate then hum.AutoRotate = false end
+	if FM.dir then
+		hum:Move(FM.dir, false)
+		if root.CFrame.LookVector:Dot(FM.dir) < 0.9995 then
+			local p = root.Position
+			root.CFrame = CFrame.lookAt(p, p + FM.dir) -- always faces the way you're going
+		end
+	end
+	-- Stay at standing height: the height above the floor is measured once while grounded, and if you
+	-- ever drop below it (the slow sinking) you're lifted straight back up.
+	local now = os.clock()
+	if hum.FloorMaterial ~= Enum.Material.Air and now - (FM.rayT or 0) > 0.05 then
+		FM.rayT = now
+		local res = workspace:Raycast(root.Position, Vector3.new(0, -12, 0), rayParams)
+		if res then
+			local gap = root.Position.Y - res.Position.Y
+			if not FM.stand then
+				FM.stand = gap
+			elseif gap < FM.stand - 0.15 then
+				root.CFrame = root.CFrame + Vector3.new(0, FM.stand - gap, 0)
+			end
 		end
 	end
 end
-local function fmCameraOn()
-	if FM_prevCamMode ~= nil then return end
-	FM_prevCamMode = LP.CameraMode
-	FM_prevZoom = { min = LP.CameraMinZoomDistance, max = LP.CameraMaxZoomDistance }
-	local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-	FM_origWS = hum and hum.WalkSpeed or nil
-	pcall(function()
-		LP.CameraMinZoomDistance = 0.5
-		LP.CameraMaxZoomDistance = 0.5
-		LP.CameraMode = Enum.CameraMode.LockFirstPerson
-	end)
-end
-local function fmCameraOff()
-	if FM_prevCamMode == nil then return end
-	pcall(function()
-		if FM_prevZoom then
-			LP.CameraMaxZoomDistance = FM_prevZoom.max
-			LP.CameraMinZoomDistance = FM_prevZoom.min
-		end
-		LP.CameraMode = FM_prevCamMode
-		local char = LP.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		if hum and FM_origWS then hum.WalkSpeed = FM_origWS end
-		if char then fmHideHead(char, 0) end
-	end)
-	FM_prevCamMode, FM_prevZoom, FM_origWS, FM_dir = nil, nil, nil, nil
-end
 
-local function fmDrive(hum)
-	if hum.WalkSpeed ~= FM.speed then hum.WalkSpeed = FM.speed end
-	if FM_dir then hum:Move(FM_dir, false) end
-end
-
--- Bound AFTER the camera script (Camera + 1): puts the camera in your head and re-drives the Humanoid
--- after the game's own controls already wrote their MoveDirection for this frame.
+-- Bound AFTER the camera script (Camera + 1) so it re-drives the Humanoid after the game's own
+-- controls already wrote their MoveDirection for this frame.
 local FM_LOCK_STEP = "AureusFMLock"
 pcall(RunService.UnbindFromRenderStep, RunService, FM_LOCK_STEP)
 RunService:BindToRenderStep(FM_LOCK_STEP, Enum.RenderPriority.Camera.Value + 1, function()
-	if FM_prevCamMode == nil then return end
-	local cam = workspace.CurrentCamera
+	if not FM.on then return end
 	local char = LP.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	local head = char and char:FindFirstChild("Head")
-	if hum then fmDrive(hum) end
-	if cam and head then
-		fmHideHead(char, 1)
-		cam.CFrame = CFrame.new(head.Position) * cam.CFrame.Rotation * CFrame.new(0, 0, -0.4)
-	end
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then fmDrive(hum, root) end
 end)
 connect(RunService.Heartbeat, function(dt)
 	local cam = workspace.CurrentCamera
 	if not cam then return end
+	if FM.on and FM.char ~= LP.Character then fmOff() end -- respawned
 	if not fakeMacroActive() then
-		fmCameraOff()
+		fmOff()
 		return
 	end
 	local char = LP.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if not (hum and root) or hum.Health <= 0 then return end
-	fmCameraOn()
+	fmOn(hum, char)
 	-- direction follows the camera only while grounded; airborne it stays what it was at takeoff
-	if hum.FloorMaterial ~= Enum.Material.Air or not FM_dir then
+	if hum.FloorMaterial ~= Enum.Material.Air or not FM.dir then
 		local look = cam.CFrame.LookVector
 		local flat = Vector3.new(look.X, 0, look.Z)
 		if flat.Magnitude < 0.01 then
 			local rl = root.CFrame.LookVector
 			flat = Vector3.new(rl.X, 0, rl.Z)
 		end
-		if flat.Magnitude >= 0.01 then FM_dir = flat.Unit end
+		if flat.Magnitude >= 0.01 then FM.dir = flat.Unit end
 	end
-	fmDrive(hum)
 end)
 
 ----------------------------------------------------------------
@@ -1892,14 +2203,46 @@ local function aimCanAcquire(p)
 	if troot and lroot and (troot.Position - lroot).Magnitude > Aim.range then return false end
 	return true
 end
-local function aimVisible(p)
-	local cam = workspace.CurrentCamera
-	local char = p.Character
-	local part = char and (char:FindFirstChild(Aim.part) or char:FindFirstChild("HumanoidRootPart"))
-	if not (cam and part) then return false end
-	return visibleFrom(cam.CFrame.Position, part, char)
+local aimVisible
+do
+	-- Only the map counts as a wall: every player's character is excluded (so PERSON B walking in
+	-- front of PERSON A doesn't hide A). The exclusion list is rebuilt twice a second, not per call.
+	local ap = RaycastParams.new()
+	ap.FilterType = Enum.RaycastFilterType.Exclude
+	local exT, exLP = 0, nil
+	aimVisible = function(p)
+		local cam = workspace.CurrentCamera
+		local char = p.Character
+		local part = char and (char:FindFirstChild(Aim.part) or char:FindFirstChild("HumanoidRootPart"))
+		if not (cam and part) then return false end
+		local now = os.clock()
+		if now - exT > 0.5 or exLP ~= LP.Character or not p.Character then
+			exT, exLP = now, LP.Character
+			local ex = { LP.Character }
+			for _, q in ipairs(Players:GetPlayers()) do
+				if q ~= LP and q.Character then ex[#ex + 1] = q.Character end
+			end
+			ap.FilterDescendantsInstances = ex
+		end
+		local origin = cam.CFrame.Position
+		return workspace:Raycast(origin, part.Position - origin, ap) == nil
+	end
 end
 local aimActive, lockedTarget = false, nil
+-- Pixel distance from the screen center (the crosshair), or math.huge when off screen.
+Aim.dist = function(root, cam)
+	local sp, on = cam:WorldToViewportPoint(root.Position)
+	if not (on and sp.Z > 0) then return math.huge end
+	local vs = cam.ViewportSize
+	return (Vector2.new(sp.X, sp.Y) - Vector2.new(vs.X / 2, vs.Y / 2)).Magnitude
+end
+Aim.inFov = function(root, cam)
+	local sp, on = cam:WorldToViewportPoint(root.Position)
+	if not (on and sp.Z > 0) then return false end
+	local vs = cam.ViewportSize
+	local radius = (Aim.fov / 180) * (vs.X / 2)
+	return (Vector2.new(sp.X, sp.Y) - Vector2.new(vs.X / 2, vs.Y / 2)).Magnitude <= radius
+end
 local function aimAcquire()
 	local cam = workspace.CurrentCamera
 	if not cam then return nil end
@@ -2000,10 +2343,6 @@ local function baseLook(cf, aimPos, dt, target)
 	return look:Lerp(want, math.clamp(ad.vel / angle, 0, 1))
 end
 
--- Sticky aim (legit): once the view has settled on the target, it can't drift further than a small
--- hold cone away from them. The pull itself (baseLook) is untouched, so smoothness and easing
--- stay exactly as configured; this only limits how far you can be pulled off.
-local stick = { tgt = nil, engaged = false }
 -- Velocity Delay output (set each frame by vdUpdate): vdGain scales the VERTICAL pull only.
 local vdGain, vdGainH, vdActive = 1, 1, false -- vertical / horizontal pull scale
 local function ypOf(v) return math.atan2(-v.X, -v.Z), math.asin(math.clamp(v.Y, -1, 1)) end
@@ -2019,21 +2358,6 @@ local function nextLook(cf, aimPos, dt, target)
 		local ny = cy + dy * vdGainH
 		local np = cp + (rp - cp) * vdGain
 		look = Vector3.new(-math.sin(ny) * math.cos(np), math.sin(np), -math.cos(ny) * math.cos(np))
-	end
-	if vdActive or not Aim.sticky or Aim.aimmode == "Blatant" then return look end
-	local to = aimPos - cf.Position
-	if to.Magnitude < 0.05 then return look end
-	local want = to.Unit
-	if stick.tgt ~= target then stick.tgt, stick.engaged = target, false end
-	local res = look or cf.LookVector
-	local angle = math.acos(math.clamp(res:Dot(want), -1, 1))
-	local hold = math.rad(1.5 + Aim.smooth / 100 * 2.5)
-	if not stick.engaged then
-		if angle <= hold * 2 then stick.engaged = true end
-		return look
-	end
-	if angle > hold then
-		return want:Lerp(res, hold / angle).Unit
 	end
 	return look
 end
@@ -2142,19 +2466,10 @@ local function mouseAssist(cam, cf, aimPos, dt, target)
 			if dist < 1 then return end
 			destX, destY, k = tx, ty, 0.08 -- gentle nudge toward them while they're out of view
 		else
-			local holdPx = 6 + Aim.smooth / 100 * 10
-			if Aim.sticky then
-				if stick.tgt ~= target then stick.tgt, stick.engaged = target, false end
-				if not stick.engaged and dist <= holdPx * 2 then stick.engaged = true end
-			end
-			if Aim.sticky and stick.engaged and dist > holdPx then
-				destX, destY, k = tx - dx / dist * holdPx, ty - dy / dist * holdPx, 1
-			else
-				if dist < 2 then return end
-				k = pullFraction(math.clamp(1 - Aim.smooth / 100, 0.01, 1), math.clamp(dist / 400, 0, 1), dt)
-				if k <= 0 then return end
-				destX, destY = tx, ty
-			end
+			if dist < 2 then return end
+			k = pullFraction(math.clamp(1 - Aim.smooth / 100, 0.01, 1), math.clamp(dist / 400, 0, 1), dt)
+			if k <= 0 then return end
+			destX, destY = tx, ty
 		end
 	end
 	local mx, my = (destX - cur.X) * k, (destY - cur.Y) * k
@@ -2189,13 +2504,17 @@ fovStroke = Instance.new("UIStroke")
 fovStroke.Thickness = 2
 fovStroke.Color = GOLD
 fovStroke.Parent = fovCircle
+Silent.menuIsOpen = function() -- on Silent (not a new local): the main chunk is at Lua's 200-local limit
+	return Window.Holder ~= nil and Window.Holder.Visible == true
+end
 connect(RunService.RenderStepped, function()
 	local cam = workspace.CurrentCamera
-	local on = (AimBind:IsActive() and Aim.visfov and cam) and true or false
-	fovCircle.Visible = on
+	-- shown while the aimbot is active, or while the menu is open so slider changes are visible live
+	local on = ((AimBind:IsActive() or Silent.menuIsOpen()) and Aim.visfov and cam) and true or false
+	if fovCircle.Visible ~= on then fovCircle.Visible = on end
 	if on then
-		local d = (Aim.fov / 180) * cam.ViewportSize.X
-		fovCircle.Size = UDim2.fromOffset(d, d)
+		local d = math.floor((Aim.fov / 180) * cam.ViewportSize.X + 0.5)
+		if fovCircle.Size.X.Offset ~= d then fovCircle.Size = UDim2.fromOffset(d, d) end
 	end
 end)
 
@@ -2215,12 +2534,12 @@ silentFovStroke.Transparency = 0
 silentFovStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 silentFovStroke.Parent = silentFovRing
 connect(RunService.RenderStepped, function()
-	local show = SilentBind:IsActive() and Silent.showfov
-	silentFovRing.Visible = show
+	local show = (SilentBind:IsActive() or Silent.menuIsOpen()) and Silent.showfov and true or false
+	if silentFovRing.Visible ~= show then silentFovRing.Visible = show end
 	if show then
-		local r = math.max(math.floor(Silent.radius or Silent.fovSize or 150), 1)
+		local r = math.max(math.floor((Silent.dynFov and Silent.radius) or Silent.fovSize or 150), 1)
 		local m = UIS:GetMouseLocation()
-		silentFovRing.Size = UDim2.fromOffset(r * 2, r * 2)
+		if silentFovRing.Size.X.Offset ~= r * 2 then silentFovRing.Size = UDim2.fromOffset(r * 2, r * 2) end
 		silentFovRing.Position = UDim2.fromOffset(math.floor(m.X + 0.5), math.floor(m.Y + 0.5))
 	end
 end)
@@ -2239,6 +2558,23 @@ connect(RunService.Heartbeat, function()
 end)
 
 local wallLostAt, wallLastLook = nil, nil
+-- Ends the current lock. Unless the bind is Always, nothing new gets locked until the keybind is
+-- used again (released / toggled), so a target dying or leaving never auto-picks the next player.
+Aim.rearm = false
+Aim.pending = nil -- the player you slipped off of; the lock resumes on him when he is lockable again
+Aim.endLock = function(slipped)
+	local was = lockedTarget
+	aimActive, lockedTarget = false, nil
+	resetAssist()
+	wallLostAt = nil
+	if slipped and was then
+		-- you drifted off him (FOV / wall): keep waiting on THIS player, as long as the bind stays held
+		Aim.pending = was
+	else
+		Aim.rearm = true
+		Aim.pending = nil
+	end
+end
 -- Velocity Delay. On a movement event the pull on that axis dips and eases back up over the delay
 -- (shaped by the aimbot's easing style). The dip is moderate, so it still feels locked on, and it
 -- is humanized: every event gets its own random duration/dip, the pull wobbles a little while it
@@ -2249,15 +2585,19 @@ local wallLostAt, wallLastLook = nil, nil
 -- the target's velocity (vd.vel) that Prediction uses, so the lead follows the same delay.
 local vd = { tgt = nil, ySign = 0, yStart = nil, hStart = nil, href = Vector3.zero, hLast = 0,
 	yVar = 1, hVar = 1, seed = math.random() * 100, vel = nil }
-local function vdRamp(start, now, D, g0, var, seed)
+-- Two phases per event: HOLD (the aim barely follows on that axis) and then CATCH-UP (the pull
+-- ramps back to full, shaped by the aimbot's easing style, so it moves again and closes the gap).
+local function vdRamp(start, now, hold, catch, g0, var, seed)
 	if not start then return 1, false end
-	local u = (now - start) / (D * var)
+	local el = now - start
+	local h = hold * var
+	if el < h then
+		return math.clamp(g0 * (1 + 0.2 * math.noise(now * 3.1, seed, 0)), 0.01, 0.6), true
+	end
+	local u = (el - h) / (catch * var)
 	if u >= 1 then return 1, false end
-	local gv = math.clamp(g0 / var, 0.05, 0.9)
-	local pr = (easedProgress(u) * (u * u * (3 - 2 * u))) ^ (1 + Aim.veldelay / 600)
-	local g = gv + (1 - gv) * pr
-	g = math.clamp(g * (1 + 0.1 * math.noise(now * 2.7, seed, 0)), 0.05, 1)
-	return g, true
+	local pr = 0.5 * easedProgress(u) + 0.5 * (u * u * (3 - 2 * u))
+	return math.clamp(g0 + (1 - g0) * pr, g0, 1), true
 end
 local function vdUpdate(target, mvel, dt)
 	local now = os.clock()
@@ -2290,13 +2630,14 @@ local function vdUpdate(target, mvel, dt)
 	else
 		vd.href = vd.href:Lerp(hv, 1 - math.exp(-dt * 3))
 	end
-	local D = Aim.veldelay / 1000 * 4.2 -- was 3.5: holds the dip noticeably longer before catching up
-	local g0 = 0.48 - 0.4 * (Aim.veldelay / 300) -- was 0.6-0.45: deeper dip at every slider value (0.4 at 50ms, 0.08 at 300ms)
-	local gY, aY = vdRamp(vd.yStart, now, D, g0, vd.yVar, vd.seed)
+	local d = Aim.veldelay / 1000
+	local hold = d * 2.4 -- how long it sits still: 50ms -> 0.12s, 300ms -> 0.72s
+	local catch = 0.12 + d * 1.1 -- how long it then takes to close the gap
+	local gY, aY = vdRamp(vd.yStart, now, hold, catch, 0.03, vd.yVar, vd.seed)
 	if vd.yStart and not aY then vd.yStart = nil end
-	local gH, aH = vdRamp(vd.hStart, now, D, g0, vd.hVar, vd.seed + 17)
+	local g0H = 0.26 - 0.16 * (Aim.veldelay / 300) -- sideways tracking is held less hard than up/down
+	local gH, aH = vdRamp(vd.hStart, now, hold * 0.55, catch, g0H, vd.hVar, vd.seed + 17)
 	if vd.hStart and not aH then vd.hStart = nil end
-	gH = gH ^ 0.75
 	vdGain, vdGainH, vdActive = gY, gH, aY or aH
 	-- delayed velocity for prediction: follows the real one at the same (reduced) pace
 	local pv = vd.vel or mvel
@@ -2308,48 +2649,92 @@ connect(RunService.RenderStepped, function(dt)
 	local on = AimBind:IsActive()
 	if not on then
 		aimActive, lockedTarget = false, nil
+		Aim.rearm, Aim.pending = false, nil -- keybind released / toggled off: the next press may lock again
 		resetAssist()
-		wallLostAt, wallLastLook, vd.tgt, stick.tgt = nil, nil, nil, nil
+		wallLostAt, wallLastLook, vd.tgt = nil, nil, nil
 		return
 	end
 	if not aimActive then
+		if AimBind.mode ~= "Always" then
+			-- You slipped off someone (very high smoothness, they left the FOV): while the keybind is
+			-- still held, the moment THAT player is back in the FOV you lock onto him again. Nobody
+			-- else is picked up for you.
+			local pp = Aim.pending
+			if pp then
+				if pp.Parent ~= Players or not aimCanAcquire(pp) then
+					Aim.pending, Aim.rearm = nil, true -- he died / left / became invalid: press the keybind again
+					return
+				end
+				local cam0 = workspace.CurrentCamera
+				local proot = pp.Character and pp.Character:FindFirstChild("HumanoidRootPart")
+				if cam0 and proot and Aim.inFov(proot, cam0) and (not Aim.wall or aimVisible(pp)) then
+					Aim.pending = nil
+					lockedTarget, aimActive = pp, true
+				else
+					return
+				end
+			end
+		end
+		if not aimActive then
+		if Aim.rearm and AimBind.mode ~= "Always" then return end -- lock again only with the keybind
 		local nowc = os.clock() -- looking for a target ~25x/second is plenty
 		if nowc - (ad.acq or 0) < 0.04 then return end
 		ad.acq = nowc
 		lockedTarget = aimAcquire()
 		aimActive = lockedTarget ~= nil
 		if not aimActive then resetAssist() return end
+		end
 	end
 	if lockedTarget and not aimCanAcquire(lockedTarget) then lockedTarget = nil end
 	if lockedTarget and not lockedTarget.Character then return end
 	if not lockedTarget then
-		aimActive = false
-		resetAssist()
-		wallLostAt, wallLastLook, vd.tgt, stick.tgt = nil, nil, nil, nil
+		Aim.endLock() -- target died / left / became invalid
+		wallLastLook, vd.tgt = nil, nil
 		return
 	end
 
 	local cam = workspace.CurrentCamera
+	-- Target switching. Without Sticky Aim the lock follows whoever is closest to the crosshair, so if
+	-- PERSON B moves in front of you, you go to B. With Sticky Aim you stay on PERSON A and nobody
+	-- else is picked up while you're locked on him.
+	if cam and not Aim.sticky then
+		local nowc = os.clock()
+		if nowc - (ad.sw or 0) >= 0.04 then
+			ad.sw = nowc
+			local best = aimAcquire()
+			if best and best ~= lockedTarget then
+				local br = best.Character and best.Character:FindFirstChild("HumanoidRootPart")
+				local lr = lockedTarget.Character and lockedTarget.Character:FindFirstChild("HumanoidRootPart")
+				if br and lr and Aim.dist(br, cam) + 12 < Aim.dist(lr, cam) then -- small margin: no flip-flopping
+					lockedTarget = best
+				end
+			end
+		end
+	end
+
 	local char = lockedTarget.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if not (cam and root) then return end
+
+	-- Locking off: once the target leaves the FOV circle (easy to do with very high smoothness) the
+	-- lock ends even with the keybind still held, and the next target is picked normally.
+	if not Aim.inFov(root, cam) then
+		Aim.endLock(true) -- slipped off him
+		return
+	end
 
 	if Aim.wall then
 		if aimVisible(lockedTarget) then
 			wallLostAt = nil
 		elseif Aim.instantwall then
 			-- Instant Wall check: the ray to the target hit something that isn't them -> drop now.
-			aimActive, lockedTarget = false, nil
-			resetAssist()
-			wallLostAt = nil
+			Aim.endLock(true)
 			return
 		else
 			-- Wall check: no pulling while hidden; let go once the delay has passed.
 			wallLostAt = wallLostAt or os.clock()
 			if os.clock() - wallLostAt >= Aim.walldelay / 1000 then
-				aimActive, lockedTarget = false, nil
-				resetAssist()
-				wallLostAt = nil
+				Aim.endLock(true)
 			end
 			return
 		end
@@ -2371,7 +2756,7 @@ connect(RunService.RenderStepped, function(dt)
 	-- Prediction uses the delayed velocity while Velocity Delay is on, so the lead eases with the
 	-- same delay instead of snapping, and still applies during it.
 	local pvel = vd.vel or mvel
-	if Aim.pred > 0 and not Aim.resolver then
+	if Aim.pred > 0 then -- same lead in Legit and Blatant (Resolver no longer switches it off)
 		local comp = 1
 		if Aim.aimmode ~= "Blatant" then
 			comp = 1 + 2 * math.clamp((Aim.smooth - 60) / 40, 0, 1) ^ 2 -- keeps the lead effective at very high smoothness
@@ -2458,7 +2843,7 @@ end
 
 -- Current targeting radius: the FOV slider, or the smoothed dynamic radius.
 local function silentRadius()
-	return math.max(Silent.radius or Silent.fovSize, 1)
+	return math.max((Silent.dynFov and Silent.radius) or Silent.fovSize, 1)
 end
 -- Dynamic FOV: the closer the nearest enemy, the bigger the radius (between Minimum and Maximum);
 -- Silent.radius eases toward that goal at FOV Transition Speed.
@@ -2680,7 +3065,7 @@ connect(RunService.Heartbeat, function(dt)
 	Silent.target = target
 
 	local aim = Silent.force and silentReal or silentSpoof
-	for _ = 1, Silent.force and 2 or 1 do sendAim(aim) end
+	sendAim(aim)
 	local head = LP.Character and LP.Character:FindFirstChild("Head")
 	silentFlickAt(head and head.Position or cam.CFrame.Position, aim)
 end)
@@ -2752,6 +3137,19 @@ ESP.previewOn, ESP.previewSpin = false, true
 		pos = { name = { cx = 0, ty = 0 }, dist = { cx = 0, ty = 0 }, weapon = { cx = 0, ty = 0 } },
 	}
 	-- x,y,fw,fh = the box. list[1..n] = { key, w, h }. Returns LAY (shared table: read it right away).
+	-- Corner box geometry, shared by the real ESP and the preview: 8 segments { x1, y1, x2, y2 }.
+	local CS = {}
+	for i = 1, 8 do CS[i] = { 0, 0, 0, 0 } end
+	ESP.cornerSegs = function(x, y, fw, fh)
+		local l = math.max(math.floor(math.min(fw, fh) * 0.28), 3)
+		local r, b = x + fw, y + fh
+		local function set(i, x1, y1, x2, y2) local c = CS[i]; c[1], c[2], c[3], c[4] = x1, y1, x2, y2 end
+		set(1, x, y, x + l, y);   set(2, x, y, x, y + l)
+		set(3, r, y, r - l, y);   set(4, r, y, r, y + l)
+		set(5, x, b, x + l, b);   set(6, x, b, x, b - l)
+		set(7, r, b, r - l, b);   set(8, r, b, r, b - l)
+		return CS
+	end
 	ESP.layout = function(x, y, fw, fh, hpOn, list, n)
 		local ext = LAY.ext
 		ext.Top, ext.Bottom, ext.Left, ext.Right = 3, 3, 3, 3
@@ -2831,6 +3229,13 @@ end)()
 		Size = UDim2.new(1, 0, 0, 2), ZIndex = 4, Parent = win })
 	theme(accentBar, { BackgroundColor3 = "AccentColor" })
 	Silent.espPreviewGui = winOuter -- destroyed by the existing unload cleanup
+	local espO = Window.Logo and Window.Logo.make(winOuter) -- same logo overlay as the menu
+	if Window.Logo then
+		-- docked: the preview moves together with the menu, so it shows the logo too
+		table.insert(Window.Logo.followers, function()
+			if not ESP.detached and winOuter.Visible and espO then espO.ping() end
+		end)
+	end
 	plabel(win, "ESP Preview", { Position = UDim2.fromOffset(7, 4), Size = UDim2.new(1, -70, 0, 16) })
 
 	local resetBtn = mk("TextButton", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 1),
@@ -2838,25 +3243,13 @@ end)()
 		TextColor3 = GREY, AutoButtonColor = false, ZIndex = 9, Parent = win })
 	stroke(resetBtn, BLACK, 1)
 
-	local spinBtn = mk("TextButton", { BackgroundTransparency = 1, AutoButtonColor = false, AnchorPoint = Vector2.new(0, 1),
-		Position = UDim2.new(0, 8, 1, -33), Size = UDim2.new(1, -16, 0, 14), Text = "", Font = FONT, TextSize = 11,
-		TextColor3 = Color3.fromRGB(150, 150, 150), TextXAlignment = Enum.TextXAlignment.Left,
-		TextStrokeTransparency = 1, ZIndex = 9, Parent = win })
-	stroke(spinBtn, BLACK, 1)
-	local function refreshSpin() spinBtn.Text = (ESP.previewSpin and "[x] " or "[ ] ") .. "Spin enabled" end
-	spinBtn.MouseButton1Click:Connect(function() ESP.previewSpin = not ESP.previewSpin; refreshSpin() end)
-	refreshSpin()
-
 	local hintDefault = "LMB rotate | wheel zoom"
 	local hint = plabel(win, hintDefault, { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 8, 1, -19),
 		Size = UDim2.new(1, -16, 0, 14), TextSize = 11, TextColor3 = Color3.fromRGB(150, 150, 150),
-		TextTruncate = Enum.TextTruncate.AtEnd })
-	plabel(win, "drag name / dist / weapon / hp to move them", { AnchorPoint = Vector2.new(0, 1),
-		Position = UDim2.new(0, 8, 1, -5), Size = UDim2.new(1, -70, 0, 14), TextSize = 11,
-		TextColor3 = Color3.fromRGB(110, 110, 110), TextTruncate = Enum.TextTruncate.AtEnd })
+		TextTruncate = Enum.TextTruncate.AtEnd, Visible = false }) -- no help text in the window any more
 
 	local vpOuter = mk("Frame", { BackgroundColor3 = BLACK, BorderColor3 = BLACK, Position = UDim2.fromOffset(8, 24),
-		Size = UDim2.new(1, -16, 1, -76), ZIndex = 4, Parent = win })
+		Size = UDim2.new(1, -16, 1, -54), ZIndex = 4, Parent = win })
 	local vpInner = mk("Frame", { BackgroundColor3 = Color3.fromRGB(16, 16, 16), BorderColor3 = Library.OutlineColor,
 		BorderMode = Enum.BorderMode.Inset, Size = UDim2.fromScale(1, 1), ClipsDescendants = true, ZIndex = 5, Parent = vpOuter })
 	local vp = mk("ViewportFrame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
@@ -2885,6 +3278,8 @@ end)()
 	dotOut.AnchorPoint, dot.AnchorPoint = Vector2.new(0.5, 0.5), Vector2.new(0.5, 0.5)
 	local boxOut = rect(11, BLACK, 3)
 	local box, boxStroke = rect(12, WHITE, 1)
+	local cornOut, corn = {}, {}
+	for i = 1, 8 do cornOut[i] = solid(11, BLACK); corn[i] = solid(12, WHITE) end
 	local hpBack, hpFill = solid(13, BLACK), solid(14, Color3.fromRGB(70, 255, 110))
 
 	local ghostStrokes = {}
@@ -3064,22 +3459,80 @@ end)()
 
 	local dockSide, dockLastX, flipT0, flipFrom = nil, 0, -10, 0
 	local FLIP_TIME = 0.28
-	local function updateDock()
-		local holder = Window.Holder
-		local show = ESP.previewOn and tabOn and holder and holder.Visible
-		winOuter.Visible = show and true or false
-		if not show then dockSide = nil return end
+	ESP.detached, ESP.detPos, ESP.detH = false, nil, 420
+	local TRANS = 0.32
+	local trans = nil -- glide between docked and free positions
+	local popScale = Instance.new("UIScale")
+	popScale.Parent = winOuter
+	-- a small lift when the preview detaches or docks again
+	local function pop()
+		popScale.Scale = 1
+		local up = TweenService:Create(popScale, TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1.03 })
+		up.Completed:Connect(function()
+			TweenService:Create(popScale, TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+		end)
+		up:Play()
+	end
+	local function startTrans()
+		trans = { t0 = os.clock(), pos = winOuter.AbsolutePosition, size = winOuter.AbsoluteSize }
+	end
+	-- where the docked window would sit right now
+	local function dockSlot(holder)
 		local ap, as = holder.AbsolutePosition, holder.AbsoluteSize
 		local sw = gui.AbsoluteSize.X
-		local side = (ap.X + as.X + 3 + WIN_W > sw) and "left" or "right"
-		local x = (side == "right") and (ap.X + as.X + 3) or (ap.X - WIN_W - 3)
-		if dockSide ~= nil and side ~= dockSide then flipT0, flipFrom = os.clock(), dockLastX end
-		dockSide = side
-		local t = (os.clock() - flipT0) / FLIP_TIME
-		if t < 1 then x = flipFrom + (x - flipFrom) * (1 - (1 - t) ^ 3) end
-		dockLastX = x
-		winOuter.Size = UDim2.fromOffset(WIN_W, as.Y)
-		winOuter.Position = UDim2.fromOffset(x, ap.Y)
+		local right = ap.X + as.X + 3
+		local x = (right + WIN_W > sw) and (ap.X - WIN_W - 3) or right
+		return Vector2.new(x, ap.Y)
+	end
+	ESP.detach = function(pos)
+		ESP.detached = true
+		ESP.detPos = pos
+		ESP.detH = winOuter.AbsoluteSize.Y
+		dockSide = nil
+		pop()
+	end
+	ESP.attach = function()
+		startTrans()
+		ESP.detached = false
+		dockSide = nil
+		pop()
+	end
+	local function updateDock()
+		local holder = Window.Holder
+		local show = ESP.previewOn and holder and holder.Visible and (ESP.detached or tabOn)
+		winOuter.Visible = show and true or false
+		if not show then dockSide = nil; trans = nil return end
+		local tpos, tsize
+		if ESP.detached then
+			local sw, sh = gui.AbsoluteSize.X, gui.AbsoluteSize.Y
+			local p = ESP.detPos or Vector2.new(20, 60)
+			p = Vector2.new(math.clamp(p.X, 0, math.max(sw - WIN_W, 0)), math.clamp(p.Y, 0, math.max(sh - 60, 0)))
+			ESP.detPos = p
+			tpos, tsize = p, Vector2.new(WIN_W, ESP.detH)
+		else
+			local ap, as = holder.AbsolutePosition, holder.AbsoluteSize
+			local sw = gui.AbsoluteSize.X
+			local side = (ap.X + as.X + 3 + WIN_W > sw) and "left" or "right"
+			local x = (side == "right") and (ap.X + as.X + 3) or (ap.X - WIN_W - 3)
+			if dockSide ~= nil and side ~= dockSide then flipT0, flipFrom = os.clock(), dockLastX end
+			dockSide = side
+			local t = (os.clock() - flipT0) / FLIP_TIME
+			if t < 1 then x = flipFrom + (x - flipFrom) * (1 - (1 - t) ^ 3) end
+			dockLastX = x
+			tpos, tsize = Vector2.new(x, ap.Y), Vector2.new(WIN_W, as.Y)
+		end
+		if trans then
+			local t = (os.clock() - trans.t0) / TRANS
+			if t >= 1 then
+				trans = nil
+			else
+				local e = 1 - (1 - t) ^ 3
+				tpos = trans.pos:Lerp(tpos, e)
+				tsize = trans.size:Lerp(tsize, e)
+			end
+		end
+		winOuter.Size = UDim2.fromOffset(tsize.X, tsize.Y)
+		winOuter.Position = UDim2.fromOffset(tpos.X, tpos.Y)
 	end
 
 	-- ───────── input ─────────
@@ -3090,7 +3543,50 @@ end)()
 	vpOuter.MouseEnter:Connect(function() overWin = true end)
 	vpOuter.MouseLeave:Connect(function() overWin = false end)
 	local function overPreview() return winOuter.Visible and overWin end
-	local function mouseLocal() return UIS:GetMouseLocation() - overlay.AbsolutePosition end
+	-- GetMouseLocation includes the top-bar inset, AbsolutePosition doesn't (unless the gui ignores
+	-- the inset): that mismatch was the Mouse tracer origin being offset in the preview.
+	local function mouseLocal()
+		local m = UIS:GetMouseLocation()
+		if not gui.IgnoreGuiInset then m = m - GuiService:GetGuiInset() end
+		return m - overlay.AbsolutePosition
+	end
+
+	-- Drag the preview by its title bar, like the menu: it detaches as soon as you move it. Let go
+	-- close to the menu (or double-click the title bar) and it glides back and docks again.
+	local dragWin, lastClick = nil, 0
+	local hdr = mk("TextButton", { BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+		Size = UDim2.new(1, 0, 0, 22), ZIndex = 8, Parent = win })
+	hdr.InputBegan:Connect(function(i)
+		if i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+		local now = os.clock()
+		if ESP.detached and now - lastClick < 0.35 then
+			lastClick, dragWin = 0, nil
+			ESP.attach()
+			return
+		end
+		lastClick = now
+		local ap = winOuter.AbsolutePosition
+		dragWin = { m0 = UIS:GetMouseLocation(), p0 = Vector2.new(ap.X, ap.Y), moved = false }
+	end)
+	connect(UIS.InputChanged, function(i)
+		if not dragWin or i.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+		local d = UIS:GetMouseLocation() - dragWin.m0
+		if not dragWin.moved then
+			if d.Magnitude < 5 then return end
+			dragWin.moved = true
+			if not ESP.detached then ESP.detach(dragWin.p0) end
+		end
+		ESP.detPos = dragWin.p0 + d
+		if espO then espO.ping() end
+	end)
+	connect(UIS.InputEnded, function(i)
+		if i.UserInputType ~= Enum.UserInputType.MouseButton1 or not dragWin then return end
+		local w = dragWin
+		dragWin = nil
+		if w.moved and ESP.detached and ESP.detPos and Window.Holder then
+			if (ESP.detPos - dockSlot(Window.Holder)).Magnitude < 70 then ESP.attach() end
+		end
+	end)
 
 	local hpCur, hpVertical = nil, true
 	local function beginDrag(kind, p0)
@@ -3232,12 +3728,26 @@ end)()
 		local fw, fh = math.floor(bw), math.floor(bh)
 
 		-- box
-		boxOut.Visible, box.Visible = ESP.box, ESP.box
-		if ESP.box then
+		local isCorner = ESP.box and ESP.boxType == "Corner"
+		local isFull = ESP.box and not isCorner
+		boxOut.Visible, box.Visible = isFull, isFull
+		if isFull then
 			local at, size = UDim2.fromOffset(x, y), UDim2.fromOffset(fw, fh)
 			boxOut.Position, boxOut.Size, box.Position, box.Size = at, size, at, size
 			boxStroke.Color = ESP.boxColor
 		end
+		if isCorner then
+			local segs = ESP.cornerSegs(x, y, fw, fh)
+			for i = 1, 8 do
+				local sg = segs[i]
+				local px, py = math.min(sg[1], sg[3]), math.min(sg[2], sg[4])
+				local sw2, sh2 = math.max(math.abs(sg[3] - sg[1]), 1), math.max(math.abs(sg[4] - sg[2]), 1)
+				cornOut[i].Position, cornOut[i].Size = UDim2.fromOffset(px - 1, py - 1), UDim2.fromOffset(sw2 + 2, sh2 + 2)
+				corn[i].Position, corn[i].Size = UDim2.fromOffset(px, py), UDim2.fromOffset(sw2, sh2)
+				corn[i].BackgroundColor3 = ESP.boxColor
+			end
+		end
+		for i = 1, 8 do cornOut[i].Visible, corn[i].Visible = isCorner, isCorner end
 
 		-- label list (same structure the real ESP builds)
 		local list, n = ESP.list, 0
@@ -3331,7 +3841,7 @@ end)()
 			local o, from = ESP.tracerOrigin, nil
 			if o == "Mouse" then
 				local m = mouseLocal()
-				from = (m.X >= 0 and m.X <= W and m.Y >= 0 and m.Y <= H) and m or Vector2.new(W / 2, H)
+				from = m -- follows the real mouse, also outside the preview
 			elseif o == "Top" then from = Vector2.new(W / 2, 0)
 			elseif o == "Center" then from = Vector2.new(W / 2, H / 2)
 			else from = Vector2.new(W / 2, H) end
@@ -3408,6 +3918,10 @@ build("Visuals (ESP Preview)", function()
 	local sec = VisualsTab:AddLeftGroupbox("ESP Preview")
 	sec:AddToggle("esp_preview_enabled", { Text = "ESP Preview", Default = false,
 		Callback = function(v) ESP.previewOn = v end })
+	dependsOn(sec, { "esp_preview_enabled" }, function(box)
+		box:AddToggle("esp_preview_spin", { Text = "Spin", Default = true,
+			Callback = function(v) ESP.previewSpin = v end })
+	end)
 end)
 
 ----------------------------------------------------------------
@@ -3454,7 +3968,14 @@ local function S(o, k, v)
 end
 local function espHide(p)
 	local e = espDraw[p]
-	if e then for _, o in pairs(e) do S(o, "Visible", false) end end
+	if not e then return end
+	for k, o in pairs(e) do
+		if k == "cOut" or k == "cLine" then
+			for _, l in ipairs(o) do S(l, "Visible", false) end
+		else
+			S(o, "Visible", false)
+		end
+	end
 end
 local function edgePointScreen(cam, worldPos, vs)
 	local rel = cam.CFrame:PointToObjectSpace(worldPos)
@@ -3492,7 +4013,8 @@ local function espUpdate(p, cam, vs)
 	local y = math.floor(math.min(top.Y, bot.Y))
 	local fh, fw = math.floor(h), math.floor(w)
 
-	if ESP.box then
+	local corner = ESP.box and ESP.boxType == "Corner"
+	if ESP.box and not corner then
 		local at, size = Vector2.new(x, y), Vector2.new(fw, fh)
 		S(e.boxOut, "Position", at); S(e.boxOut, "Size", size)
 		S(e.box, "Position", at); S(e.box, "Size", size)
@@ -3500,6 +4022,28 @@ local function espUpdate(p, cam, vs)
 		S(e.boxOut, "Visible", true); S(e.box, "Visible", true)
 	else
 		S(e.boxOut, "Visible", false); S(e.box, "Visible", false)
+	end
+	local co, cl = e.cOut, e.cLine
+	if corner then
+		if not co then
+			co, cl = {}, {}
+			for i = 1, 8 do
+				co[i] = mkDraw("Line", { Thickness = 3, Color = ESP_BLACK, Visible = false, ZIndex = 1 })
+				cl[i] = mkDraw("Line", { Thickness = 1, Color = WHITE, Visible = false, ZIndex = 2 })
+			end
+			e.cOut, e.cLine = co, cl
+		end
+		local segs = ESP.cornerSegs(x, y, fw, fh)
+		for i = 1, 8 do
+			local sg = segs[i]
+			local a, b = Vector2.new(sg[1], sg[2]), Vector2.new(sg[3], sg[4])
+			local o, l = co[i], cl[i]
+			S(o, "From", a); S(o, "To", b)
+			S(l, "From", a); S(l, "To", b); S(l, "Color", ESP.boxColor)
+			S(o, "Visible", true); S(l, "Visible", true)
+		end
+	elseif co then
+		for i = 1, 8 do S(co[i], "Visible", false); S(cl[i], "Visible", false) end
 	end
 
 	-- text labels: gathered into one list, then laid out by the shared ESP.layout (same one the preview uses)
@@ -3630,7 +4174,13 @@ end)
 connect(Players.PlayerRemoving, function(p)
 	local e = espDraw[p]
 	if e then
-		for _, o in pairs(e) do pcall(function() o:Remove() end) end
+		for k, o in pairs(e) do
+			if k == "cOut" or k == "cLine" then
+				for _, l in ipairs(o) do pcall(function() l:Remove() end) end
+			else
+				pcall(function() o:Remove() end)
+			end
+		end
 		espDraw[p] = nil
 	end
 end)
@@ -4136,6 +4686,7 @@ local function __iife()
 		BackgroundColor3 = Library.BackgroundColor, BorderColor3 = Library.OutlineColor, Visible = false, Active = true,
 	}, gui)
 	themed(panel, { BackgroundColor3 = "BackgroundColor", BorderColor3 = "OutlineColor" })
+	local musicO = Window.Logo and Window.Logo.make(panel) -- logo shows while the panel is dragged
 
 	local head = box(UDim2.new(1, 0, 0, 22), nil, panel)
 	local accentLine = mk("Frame", { Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = Library.AccentColor, BorderSizePixel = 0 }, head)
@@ -4256,6 +4807,7 @@ local function __iife()
 		if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
 			local d = i.Position - dragStart
 			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			if musicO then musicO.ping() end
 		end
 	end)
 	connect(UIS.InputEnded, function(i)
@@ -4461,6 +5013,15 @@ build("PlayerList", function()
 
 	local loading = false -- true while toggles are being set from saved data (callbacks must not write)
 	local entries = {}
+
+	-- Search box above the list: filters by username or display name as you type.
+	local searchText = ""
+	local applyFilter
+	leftBox:AddInput("pl_search", { Text = "Search", Default = "", Placeholder = "name or display name...",
+		Callback = function(v)
+			searchText = tostring(v or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+			if applyFilter then applyFilter() end
+		end })
 
 	----------------------------------------------------------------
 	-- LEFT: scrollable player list
@@ -5002,6 +5563,7 @@ build("PlayerList", function()
 		for p in pairs(entries) do ps[#ps + 1] = p end
 		table.sort(ps, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
 		for i, p in ipairs(ps) do entries[p].btn.LayoutOrder = i end
+		if applyFilter then applyFilter() end
 	end
 	local function addEntry(p)
 		if p == LP or entries[p] then return end
@@ -5048,6 +5610,15 @@ build("PlayerList", function()
 		task.delay(0.3, plRecount) -- once they're really gone from Players
 	end
 
+	-- search filter: hides list rows that don't match (username or display name)
+	applyFilter = function()
+		for p, e in pairs(entries) do
+			e.btn.Visible = searchText == ""
+				or p.Name:lower():find(searchText, 1, true) ~= nil
+				or p.DisplayName:lower():find(searchText, 1, true) ~= nil
+		end
+	end
+
 	updateHeader(nil)
 	for _, p in ipairs(Players:GetPlayers()) do addEntry(p) end
 	connect(Players.PlayerAdded, addEntry)
@@ -5071,6 +5642,12 @@ build("Settings", function()
 		Callback = function(v) FX.particles = v end })
 	menu:AddToggle("fx_blur", { Text = "Blur", Default = false,
 		Callback = function(v) FX.blur = v end })
+	menu:AddToggle("wm_owner", { Text = "Owner watermark", Default = true,
+		Callback = function(v) Window.WM.owner = v; if Window.WM.refresh then Window.WM.refresh() end end })
+	menu:AddToggle("wm_stats", { Text = "FPS & ping", Default = true,
+		Callback = function(v) Window.WM.stats = v; if Window.WM.refresh then Window.WM.refresh() end end })
+	menu:AddToggle("logo_overlay", { Text = "Logo when moving", Default = true,
+		Callback = function(v) if Window.Logo then Window.Logo.on = v end end })
 	menu:AddButton({ Text = "Unload", Func = function()
 		if _G.AureusCleanup then pcall(_G.AureusCleanup); _G.AureusCleanup = nil end
 	end })
@@ -5093,7 +5670,7 @@ end)
 build("Settings (configs)", function()
 	SaveManager:SetLibrary(Library)
 	SaveManager:IgnoreThemeSettings()
-	local ignore = { "MenuKeybind", "fx_particles", "fx_blur", "reexec_auto", "reexec_stealth", "pl_black", "pl_white", "pl_view", "pl_spec", "pl_perm_white", "pl_perm_black" }
+	local ignore = { "MenuKeybind", "fx_particles", "fx_blur", "reexec_auto", "reexec_stealth", "pl_black", "pl_white", "pl_view", "pl_spec", "pl_perm_white", "pl_perm_black", "pl_search" }
 	for _, f in ipairs(PL_FEATURES) do
 		ignore[#ignore + 1] = "pl_bl_" .. f.key
 		ignore[#ignore + 1] = "pl_wl_" .. f.key
@@ -5351,14 +5928,96 @@ local function __iife()
 end __iife()
 
 ----------------------------------------------------------------
+-- WATERMARK beside the title: "Aureus.lua | 11phhs | 144 fps · 42 ms". Refreshes once a second (not
+-- every frame); every part can be switched off in Settings > Menu.
+----------------------------------------------------------------
+
+;(function()
+	local WM = Window.WM
+	local Stats = game:GetService("Stats")
+	local frames = 0
+	connect(RunService.RenderStepped, function() frames += 1 end)
+	local function getPing()
+		local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+		if ok and type(v) == "number" then return math.floor(v + 0.5) end
+		local ok2, p = pcall(function() return LP:GetNetworkPing() end)
+		return ok2 and math.floor(p * 1000 + 0.5) or 0
+	end
+	task.spawn(function()
+		local title
+		for _ = 1, 20 do
+			task.wait(0.25)
+			if not alive then return end
+			if Window.Holder then
+				for _, d in ipairs(Window.Holder:GetDescendants()) do
+					if d:IsA("TextLabel") and d.Text == WINDOW_TITLE then title = d break end
+				end
+			end
+			if title then break end
+		end
+		if not title then return end
+		local tw = title.TextBounds.X
+		if tw < 1 then tw = (Library:GetTextBounds(title.Text, title.Font, title.TextSize)) end
+		local x = title.Position.X.Offset + tw + 10
+		-- cloned from the title so font and stroke are identical, a touch smaller, and with the
+		-- same gold<->cream shimmer as the gears and tab icons
+		local wm = title:Clone()
+		for _, ch in ipairs(wm:GetChildren()) do ch:Destroy() end
+		wm.RichText = false
+		wm.Text = ""
+		wm.TextSize = math.max(title.TextSize - 2, 12)
+		wm.TextColor3 = Color3.new(1, 1, 1)
+		wm.TextXAlignment = Enum.TextXAlignment.Left
+		wm.Position = UDim2.new(title.Position.X.Scale, x, title.Position.Y.Scale, title.Position.Y.Offset)
+		wm.Size = UDim2.new(1, -x, title.Size.Y.Scale, title.Size.Y.Offset)
+		wm.Parent = title.Parent
+		local wmGrad = Instance.new("UIGradient")
+		wmGrad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, GOLD), ColorSequenceKeypoint.new(0.5, CREAM), ColorSequenceKeypoint.new(1, GOLD),
+		})
+		wmGrad.Parent = wm
+		local gAcc = 0
+		connect(RunService.RenderStepped, function(dt)
+			gAcc += dt
+			if gAcc < 1 / 30 or not wm.Visible then return end
+			gAcc = 0
+			if not (Window.Holder and Window.Holder.Visible) then return end
+			wmGrad.Offset = Vector2.new(((os.clock() * 0.35) % 2) - 1, 0)
+		end)
+
+		local fps, ping = 0, 0
+		local SEP = "|"
+		local function render()
+			local parts = {}
+			if WM.owner then parts[#parts + 1] = "11phhs" end
+			if WM.stats then parts[#parts + 1] = fps .. " fps  \194\183  " .. ping .. " ms" end
+			if #parts == 0 then wm.Visible = false return end
+			wm.Visible = true
+			wm.Text = SEP .. "  " .. table.concat(parts, "  " .. SEP .. "  ")
+		end
+		WM.refresh = render
+		local last = os.clock()
+		while alive do
+			task.wait(1)
+			local now = os.clock()
+			fps = math.floor(frames / math.max(now - last, 0.001) + 0.5)
+			frames, last = 0, now
+			ping = getPing()
+			render()
+		end
+	end)
+end)()
+
+----------------------------------------------------------------
 -- CLEANUP
 ----------------------------------------------------------------
 _G.AureusCleanup = function()
 	alive = false
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() if Silent.hbxRestore then Silent.hbxRestore() end end)
 	pcall(RunService.UnbindFromRenderStep, RunService, unflickBind)
 	pcall(RunService.UnbindFromRenderStep, RunService, FM_LOCK_STEP)
-	pcall(fmCameraOff)
+	pcall(fmOff)
 	pcall(function() game:GetService("ContextActionService"):UnbindAction("AureusPreviewWheel") end)
 	if silentFlickSaved then
 		local c = workspace.CurrentCamera
@@ -5377,7 +6036,13 @@ _G.AureusCleanup = function()
 		if Silent.espPreviewGui then Silent.espPreviewGui:Destroy() end
 	end)
 	for _, e in pairs(espDraw) do
-		for _, o in pairs(e) do pcall(function() o:Remove() end) end
+		for k, o in pairs(e) do
+			if k == "cOut" or k == "cLine" then
+				for _, l in ipairs(o) do pcall(function() l:Remove() end) end
+			else
+				pcall(function() o:Remove() end)
+			end
+		end
 	end
 	pcall(function() fovGui:Destroy() end)
 	pcall(function() Library:Unload() end)
