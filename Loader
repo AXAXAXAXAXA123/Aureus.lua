@@ -29,78 +29,7 @@ local function connect(sig, fn)
 	table.insert(conns, c)
 	return c
 end
-----------------------------------------------------------------
--- REVEAL AUREUS: chat command
-----------------------------------------------------------------
-local AUREUS_IDS = {
-	[417217537]   = true,
-	[2732073747]  = true,
-	[12187123954] = true,
-	[8708214676]  = true,
-	[12201974508] = true,
-    [10752394218] = true,
-}
-local AUREUS_PHRASE = "what can i do for my glorious king phhs?"
-local AUREUS_LOCK_TIME = 5
 
-local function aureuTeleportToMe(targetPlayer)
-	local myChar = LP.Character
-	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-	if not myRoot then return end
-	local tChar = targetPlayer.Character
-	local tRoot = tChar and tChar:FindFirstChild("HumanoidRootPart")
-	if not tRoot then return end
-	tRoot.CFrame = myRoot.CFrame + myRoot.CFrame.LookVector * 4
-end
-
-local function aureuLockPlayer(targetPlayer, seconds)
-	local tChar = targetPlayer.Character
-	local hum = tChar and tChar:FindFirstChildOfClass("Humanoid")
-	if not hum then return end
-	local origWS = hum.WalkSpeed
-	hum.WalkSpeed = 0
-	task.delay(seconds, function()
-		if hum and hum.Parent then
-			hum.WalkSpeed = origWS
-		end
-	end)
-end
-
-connect(Players.PlayerAdded, function(p)
-	if not AUREUS_IDS[p.UserId] then return end
-	p.Chatted:Connect(function(msg)
-		if msg:lower():find("reveal aureus", 1, true) then
-			for _, pl in ipairs(Players:GetPlayers()) do
-				if pl ~= LP and AUREUS_IDS[pl.UserId] then
-					aureuTeleportToMe(pl)
-					aureuLockPlayer(pl, AUREUS_LOCK_TIME)
-					pcall(function()
-						pl:Chat(AUREUS_PHRASE)
-					end)
-				end
-			end
-		end
-	end)
-end)
-
--- also hook players already in the server when the script loads
-for _, p in ipairs(Players:GetPlayers()) do
-	if p ~= LP and AUREUS_IDS[p.UserId] then
-		p.Chatted:Connect(function(msg)
-			if msg:lower():find("reveal aureus", 1, true) then
-				for _, pl in ipairs(Players:GetPlayers()) do
-					if pl ~= LP and AUREUS_IDS[pl.UserId] then
-						aureuTeleportToMe(pl)
-						aureuLockPlayer(pl, AUREUS_LOCK_TIME)
-						pcall(function()
-							pl:Chat(AUREUS_PHRASE)
-						end)
-					end
-				end
-			end
-		end)
-	end
-end)
 ----------------------------------------------------------------
 -- LOAD LINORIALIB
 ----------------------------------------------------------------
@@ -6095,7 +6024,7 @@ _G.AureusCleanup = function()
 		if c then pcall(function() c.CFrame = silentFlickSaved end) end
 		silentFlickSaved = nil
 	end
-	silentOn, silentSpoof, silentLastTarget = false, nil, nil
+	silentOn, silentSpWoof, silentLastTarget = false, nil, nil
 	if AV.removeTool then pcall(AV.removeTool) end
 	pcall(function() if AV.folder then AV.folder:Destroy() end end)
 	if PL.stopSpectate then pcall(PL.stopSpectate) end
