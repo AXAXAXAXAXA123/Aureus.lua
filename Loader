@@ -984,7 +984,16 @@ end)
 ----------------------------------------------------------------
 -- SHARED GAME HELPERS
 ----------------------------------------------------------------
-local GUN_KINDS = { { "db", "doublebarrel" }, { "tac", "tacticalshotgun" }, { "rev", "revolver" }, { "smg", "smg" } }
+local GUN_KINDS = {
+	-- shotguns (db = double-barrel style, tac = tactical/drum style; both bucket as "shotgun" in trigWeaponClass)
+	{ "db", "doublebarrel" }, { "db", "doublebarrelsg" },
+	{ "tac", "tacticalshotgun" }, { "tac", "shotgun" }, { "tac", "drumshotgun" },
+	-- pistols / single-shot (bucket as "smg_rev" in trigWeaponClass)
+	{ "rev", "revolver" }, { "rev", "glock" }, { "rev", "deagle" }, { "rev", "flintlock" },
+	-- rifles / smgs / autos (bucket as "smg_rev" in trigWeaponClass)
+	{ "smg", "smg" }, { "smg", "silencer" }, { "smg", "rifle" }, { "smg", "aug" }, { "smg", "ar" },
+	{ "smg", "lmg" }, { "smg", "p90" }, { "smg", "ak47" }, { "smg", "silencerar" }, { "smg", "drumgun" },
+}
 local function GunKind(name)
 	if type(name) ~= "string" then return nil end
 	local n = name:lower():gsub("[^%w]", "")
@@ -1595,7 +1604,7 @@ local function __iife()
 	local SHOTGUNS = { "[TacticalShotgun]", "[Shotgun]", "[Drum-Shotgun]", "[Double-Barrel SG]", "[Double Barrel SG]" }
 	local OTHERS = {
 		"[Revolver]", "[Silencer]", "[Glock]", "[Rifle]", "[AUG]", "[AR]", "[SMG]", "[LMG]", "[P90]", "[AK47]",
-		"[SilencerAR]", "[DrumGun]", "[Deagle]", "[Flintlock]",
+		"[SilencerAR]", "[DrumGun]", "[Deagle]",
 	}
 	local cls = {}
 	local function norm(n) return (n:lower():gsub("[^%w]", "")) end
