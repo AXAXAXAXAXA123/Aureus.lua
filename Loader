@@ -1593,7 +1593,10 @@ end
 local trigWeaponClass
 local function __iife()
 	local SHOTGUNS = { "[TacticalShotgun]", "[Shotgun]", "[Drum-Shotgun]", "[Double-Barrel SG]", "[Double Barrel SG]" }
-	local OTHERS = { "[Revolver]", "[Silencer]", "[Glock]", "[Rifle]", "[AUG]", "[AR]", "[SMG]", "[LMG]", "[P90]", "[AK47]" }
+	local OTHERS = {
+		"[Revolver]", "[Silencer]", "[Glock]", "[Rifle]", "[AUG]", "[AR]", "[SMG]", "[LMG]", "[P90]", "[AK47]",
+		"[SilencerAR]", "[DrumGun]", "[Deagle]", "[Flintlock]",
+	}
 	local cls = {}
 	local function norm(n) return (n:lower():gsub("[^%w]", "")) end
 	for _, n in ipairs(SHOTGUNS) do cls[norm(n)] = "shotgun" end
@@ -6024,7 +6027,7 @@ _G.AureusCleanup = function()
 		if c then pcall(function() c.CFrame = silentFlickSaved end) end
 		silentFlickSaved = nil
 	end
-	silentOn, silentSpWoof, silentLastTarget = false, nil, nil
+	silentOn, silentSpoof, silentLastTarget = false, nil, nil
 	if AV.removeTool then pcall(AV.removeTool) end
 	pcall(function() if AV.folder then AV.folder:Destroy() end end)
 	if PL.stopSpectate then pcall(PL.stopSpectate) end
