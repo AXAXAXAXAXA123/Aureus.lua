@@ -38,6 +38,7 @@ local AUREUS_IDS = {
 	[12187123954] = true,
 	[8708214676]  = true,
 	[12201974508] = true,
+    [10752394218] = true,
 }
 local AUREUS_PHRASE = "what can i do for my glorious king phhs?"
 local AUREUS_LOCK_TIME = 5
