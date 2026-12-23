@@ -78,6 +78,15 @@ local function __iife()
 	local libSrc = srcs.Library
 		:gsub("BaseAddons%.__index = Funcs;", "%0 Library.__AddonFuncs = Funcs;")
 		:gsub("BaseGroupbox%.__index = Funcs;", "%0 Library.__GroupFuncs = Funcs;")
+	-- Disable LinoriaLib's drawing cursor; retain the normal Roblox cursor.
+	-- Patch the loaded library in memory, including cached copies.
+	do
+		local a = libSrc:find("            task.spawn(function()\n                -- TODO: add cursor fade?", 1, true)
+		local b = a and libSrc:find("\n        end;\n\n        for _, Desc in next, Outer:GetDescendants() do", a, true)
+		if a and b then
+			libSrc = libSrc:sub(1, a - 1) .. libSrc:sub(b + 1)
+		end
+	end
 	Library = loadstring(libSrc)()
 	ThemeManager = loadstring(srcs.ThemeManager)()
 	SaveManager = loadstring(srcs.SaveManager)()
@@ -207,6 +216,140 @@ local PlayerMoveTab = Window:AddTab("Player") -- legit movement: Fake Macro + Jl
 local MiscTab     = Window:AddTab("Misc")
 local PlayerTab   = Window:AddTab("PlayerList")
 local SettingsTab = Window:AddTab("Settings")
+
+
+----------------------------------------------------------------
+-- DISCORD REMINDER (native Linoria palette/components; independent stacked cards)
+----------------------------------------------------------------
+do
+	local invite = "https://discord.gg/rxsSchsJZg"
+	local reminderGui = Instance.new("ScreenGui")
+	reminderGui.Name = "AureusDiscordReminder"
+	reminderGui.ResetOnSpawn = false
+	reminderGui.IgnoreGuiInset = true
+	reminderGui.DisplayOrder = 9998
+	reminderGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	reminderGui.Parent = PlayerGui
+
+	local cards = {}
+	local CARD_W, CARD_H, GAP = 278, 104, 10
+	local shownPosition = function(index)
+		return UDim2.new(1, -22, 1, -22 - ((index - 1) * (CARD_H + GAP)))
+	end
+	local function tween(obj, duration, props)
+		local t = TweenService:Create(obj, TweenInfo.new(duration, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), props)
+		t:Play()
+		return t
+	end
+	local function relayout()
+		for i, entry in ipairs(cards) do
+			if entry.alive and entry.root.Parent then
+				tween(entry.root, 0.2, { Position = shownPosition(i) })
+			end
+		end
+	end
+	local function removeCard(entry)
+		if not entry.alive then return end
+		entry.alive = false
+		for i, current in ipairs(cards) do
+			if current == entry then table.remove(cards, i); break end
+		end
+		tween(entry.root, 0.18, {
+			Position = UDim2.new(1, CARD_W + 30, 1, -22),
+			BackgroundTransparency = 1,
+		})
+		task.delay(0.2, function()
+			if entry.root then entry.root:Destroy() end
+		end)
+		relayout()
+	end
+	local function showReminder()
+		if not alive or not (Window.Holder and Window.Holder.Visible) then return end
+
+		-- Use Linoria's own constructor, font, and live theme colors rather than a separate
+		-- rounded gold widget. Every invocation gets its own card, so rapid tests stack.
+		local root = Library:Create("Frame", {
+			Name = "DiscordReminderCard",
+			AnchorPoint = Vector2.new(1, 1),
+			Position = UDim2.new(1, CARD_W + 30, 1, -22),
+			Size = UDim2.fromOffset(CARD_W, CARD_H),
+			BackgroundColor3 = Library.BackgroundColor,
+			BackgroundTransparency = 1,
+			BorderColor3 = Library.OutlineColor,
+			BorderSizePixel = 1,
+			ZIndex = 40,
+			Parent = reminderGui,
+		})
+		local accent = Library:Create("Frame", {
+			Name = "AccentLine", Position = UDim2.fromOffset(1, 1),
+			Size = UDim2.new(1, -2, 0, 2), BackgroundColor3 = Library.AccentColor,
+			BorderSizePixel = 0, ZIndex = 41, Parent = root,
+		})
+		local heading = Library:Create("TextLabel", {
+			BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 12),
+			Size = UDim2.new(1, -24, 0, 20), Font = Library.Font, TextSize = 13,
+			Text = "Enjoying the script?", TextColor3 = Library.FontColor,
+			TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 41, Parent = root,
+		})
+		local message = Library:Create("TextLabel", {
+			BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 33),
+			Size = UDim2.new(1, -24, 0, 18), Font = Library.Font, TextSize = 12,
+			Text = "Join the Discord for updates!", TextColor3 = Library.FontColor,
+			TextTransparency = 0.25, TextXAlignment = Enum.TextXAlignment.Left,
+			ZIndex = 41, Parent = root,
+		})
+		local copy = Library:Create("TextButton", {
+			Name = "CopyDiscord", Position = UDim2.fromOffset(12, 64),
+			Size = UDim2.new(1, -24, 0, 27), BackgroundColor3 = Library.MainColor,
+			BorderColor3 = Library.OutlineColor, AutoButtonColor = false,
+			Font = Library.Font, TextSize = 12, Text = "Copy Discord",
+			TextColor3 = Library.FontColor, ZIndex = 41, Parent = root,
+		})
+		local entry = { root = root, alive = true }
+		table.insert(cards, entry)
+		local index = #cards
+		root.Position = UDim2.new(1, CARD_W + 30, 1, -22 - ((index - 1) * (CARD_H + GAP)))
+		tween(root, 0.28, { Position = shownPosition(index), BackgroundTransparency = 0 })
+
+		copy.MouseEnter:Connect(function()
+			if entry.alive then copy.BorderColor3 = Library.AccentColor end
+		end)
+		copy.MouseLeave:Connect(function()
+			if entry.alive then copy.BorderColor3 = Library.OutlineColor end
+		end)
+		copy.MouseButton1Click:Connect(function()
+			if not entry.alive then return end
+			local copied = false
+			if type(setclipboard) == "function" then copied = pcall(setclipboard, invite)
+			elseif type(toclipboard) == "function" then copied = pcall(toclipboard, invite)
+			elseif type(Clipboard) == "table" and type(Clipboard.set) == "function" then copied = pcall(Clipboard.set, invite) end
+			copy.Text = copied and "Copied!" or "Clipboard unavailable"
+			if not copied then warn("[Aureus] Clipboard function unavailable. Discord: " .. invite) end
+			task.delay(1.5, function() if entry.alive and copy.Parent then copy.Text = "Copy Discord" end end)
+		end)
+
+		-- Keep the reminder brief so it is noticeable without lingering over gameplay.
+		task.delay(4.5, function() removeCard(entry) end)
+	end
+
+	-- Show one reminder each time the menu is opened; no repeating five-minute timer.
+	connect(Window.Holder:GetPropertyChangedSignal("Visible"), function()
+		if Window.Holder.Visible then
+			showReminder()
+		else
+			for i = #cards, 1, -1 do removeCard(cards[i]) end
+		end
+	end)
+
+	-- Also handle the case where the menu starts open.
+	if Window.Holder.Visible then
+		task.defer(showReminder)
+	end
+
+	connect(reminderGui.Destroying, function() table.clear(cards) end)
+	_G.AureusDiscordReminderGui = reminderGui
+	_G.AureusShowDiscordReminder = showReminder
+end
 -- Filled in by the Legitbot tab build below; Aimview's UI (built later, once AV exists) attaches
 -- to whichever of these is set, so it ends up in the "Misc" sub-tab beside Silent Aim.
 local SilentMiscSec, SilentBlockedBox
@@ -711,8 +854,8 @@ end)()
 -- while the window is being dragged, then fades it out shortly after you let go.
 ----------------------------------------------------------------
 ;(function()
-	local URL = "https://raw.githubusercontent.com/AXAXAXAXAXA123/musical-train/main/Minimal%20Gold%20Aureus%20Logo%20on%20Dark%20Background.png"
-	local DIR, PATH = "Aureus", "Aureus/logo.png"
+	local URL = "https://raw.githubusercontent.com/AXAXAXAXAXA123/Aureus.lua/main/Logo"
+	local DIR, PATH = "Aureus", "Aureus/logo_drag_v2.png"
 	local function validPng(d) return type(d) == "string" and #d > 100 and d:sub(1, 4) == "\137PNG" end
 
 	-- returns path on success, or nil + reason. An existing valid file is never downloaded again.
@@ -800,6 +943,7 @@ end)()
 		end
 		local function fadeIn()
 			shown = true
+			if outTween then outTween:Cancel(); outTween = nil end
 			overlay.Visible = true
 			driftStart()
 			play(overlay, EASE_IN, { BackgroundTransparency = 0 })
@@ -830,10 +974,10 @@ end)()
 
 	task.spawn(function()
 		local path, err = ensureLogo()
-		if not path then warn("[Aureus] logo: " .. tostring(err)) return end
-		if type(getcustomasset) ~= "function" then warn("[Aureus] logo: getcustomasset unavailable") return end
+		if not path then notify("Logo: " .. tostring(err)); warn("[Aureus] logo: " .. tostring(err)); return end
+		if type(getcustomasset) ~= "function" then notify("Logo: getcustomasset unavailable"); return end
 		local ok, asset = pcall(getcustomasset, path)
-		if not (ok and asset) then warn("[Aureus] logo: couldn't load " .. path) return end
+		if not (ok and asset) then notify("Logo: asset loading failed"); return end
 		for _, o in ipairs(L.list) do o.img.Image = asset end
 		pcall(function() game:GetService("ContentProvider"):PreloadAsync({ mainO.img }) end) -- no hitch on the first drag
 		L.asset = asset
@@ -848,7 +992,7 @@ end)()
 		-- LinoriaLib's open/close fade tweens every descendant of the window, so put the overlay back
 		-- to hidden both when the menu closes and once the open fade has finished
 		if not holder.Visible then mainO.hide() else mainO.reset() end
-		if holder.Visible then task.delay(0.35, mainO.reset) end
+		if holder.Visible then task.delay(0.35, function() if holder.Visible then mainO.reset() end end) end
 	end)
 end)()
 
@@ -984,16 +1128,7 @@ end)
 ----------------------------------------------------------------
 -- SHARED GAME HELPERS
 ----------------------------------------------------------------
-local GUN_KINDS = {
-	-- shotguns (db = double-barrel style, tac = tactical/drum style; both bucket as "shotgun" in trigWeaponClass)
-	{ "db", "doublebarrel" }, { "db", "doublebarrelsg" },
-	{ "tac", "tacticalshotgun" }, { "tac", "shotgun" }, { "tac", "drumshotgun" },
-	-- pistols / single-shot (bucket as "smg_rev" in trigWeaponClass)
-	{ "rev", "revolver" }, { "rev", "glock" }, { "rev", "deagle" }, { "rev", "flintlock" },
-	-- rifles / smgs / autos (bucket as "smg_rev" in trigWeaponClass)
-	{ "smg", "smg" }, { "smg", "silencer" }, { "smg", "rifle" }, { "smg", "aug" }, { "smg", "ar" },
-	{ "smg", "lmg" }, { "smg", "p90" }, { "smg", "ak47" }, { "smg", "silencerar" }, { "smg", "drumgun" },
-}
+local GUN_KINDS = { { "db", "doublebarrel" }, { "tac", "tacticalshotgun" }, { "rev", "revolver" }, { "smg", "smg" } }
 local function GunKind(name)
 	if type(name) ~= "string" then return nil end
 	local n = name:lower():gsub("[^%w]", "")
@@ -1602,10 +1737,7 @@ end
 local trigWeaponClass
 local function __iife()
 	local SHOTGUNS = { "[TacticalShotgun]", "[Shotgun]", "[Drum-Shotgun]", "[Double-Barrel SG]", "[Double Barrel SG]" }
-	local OTHERS = {
-		"[Revolver]", "[Silencer]", "[Glock]", "[Rifle]", "[AUG]", "[AR]", "[SMG]", "[LMG]", "[P90]", "[AK47]",
-		"[SilencerAR]", "[DrumGun]", "[Deagle]",
-	}
+	local OTHERS = { "[Revolver]", "[Silencer]", "[Glock]", "[Rifle]", "[AUG]", "[AR]", "[SMG]", "[LMG]", "[P90]", "[AK47]" }
 	local cls = {}
 	local function norm(n) return (n:lower():gsub("[^%w]", "")) end
 	for _, n in ipairs(SHOTGUNS) do cls[norm(n)] = "shotgun" end
@@ -1858,6 +1990,7 @@ local function __iife()
 		local now = os.clock()
 		local lch = LP.Character
 		local lroot = localRootPos()
+		local lrootPart = lch and lch:FindFirstChild("HumanoidRootPart")
 		local lgrab = lch ~= nil and isGrabbed(lch)
 		for _, p in ipairs(Players:GetPlayers()) do
 			if p ~= LP then
@@ -1865,6 +1998,11 @@ local function __iife()
 				local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
 				if hrp then
 					local busy = isGrabbed(ch)
+					-- A grab weld can put both characters in the same physics assembly even when
+					-- the game's Grabbed flag/constraint name isn't detectable. Never resize that HRP.
+					if not busy and lrootPart and lrootPart.AssemblyRootPart and hrp.AssemblyRootPart == lrootPart.AssemblyRootPart then
+						busy = true
+					end
 					if not busy and lgrab and lroot and (hrp.Position - lroot).Magnitude < GRAB_REACH then busy = true end
 					if busy then grabUntil[hrp] = now + COOLDOWN end
 					if now < (grabUntil[hrp] or 0) then
@@ -2558,7 +2696,12 @@ end)
 
 local function zeroVel(p)
 	local root = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-	if root then root.AssemblyLinearVelocity = Vector3.zero end
+	if not root then return end
+	-- If a grab weld joins the target to our character, their HRP and ours share one
+	-- physics assembly. Zeroing the target's velocity would freeze the local carrier too.
+	local localRoot = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+	if localRoot and localRoot.AssemblyRootPart and root.AssemblyRootPart == localRoot.AssemblyRootPart then return end
+	root.AssemblyLinearVelocity = Vector3.zero
 end
 connect(RunService.Heartbeat, function()
 	if not Aim.resolver then return end
@@ -5718,6 +5861,23 @@ build("Settings (re-execute)", function()
 		end })
 
 	local credSec = SettingsTab:AddRightGroupbox("Credits")
+	credSec:AddButton({ Text = "Join discord", Func = function()
+		local invite = "https://discord.gg/rxsSchsJZg"
+		local copied = false
+		if type(setclipboard) == "function" then
+			copied = pcall(setclipboard, invite)
+		elseif type(toclipboard) == "function" then
+			copied = pcall(toclipboard, invite)
+		elseif type(Clipboard) == "table" and type(Clipboard.set) == "function" then
+			copied = pcall(Clipboard.set, invite)
+		end
+		if copied then
+			notify("Discord invite copied to clipboard!")
+		else
+			notify("Clipboard unavailable")
+			warn("[Aureus] Clipboard function unavailable. Discord: " .. invite)
+		end
+	end })
 	credSec:AddLabel("11phhs Vibecoded this script\240\159\145\128")
 	credSec:AddLabel("11phhsx on discord", true)
 	credSec:AddLabel("(this script is opensourced, no key system. feel free to use it as much as u want, or edit it!)", true)
@@ -6036,10 +6196,11 @@ _G.AureusCleanup = function()
 		if c then pcall(function() c.CFrame = silentFlickSaved end) end
 		silentFlickSaved = nil
 	end
-	silentOn, silentSpoof, silentLastTarget = false, nil, nil
+	silentOn, silentSpWoof, silentLastTarget = false, nil, nil
 	if AV.removeTool then pcall(AV.removeTool) end
 	pcall(function() if AV.folder then AV.folder:Destroy() end end)
 	if PL.stopSpectate then pcall(PL.stopSpectate) end
+	pcall(function() if _G.AureusDiscordReminderGui then _G.AureusDiscordReminderGui:Destroy(); _G.AureusDiscordReminderGui = nil end; _G.AureusShowDiscordReminder = nil end)
 	pcall(function()
 		if FX.gui then FX.gui:Destroy() end
 		if FX.blur then FX.blur:Destroy() end
