@@ -1,5 +1,5 @@
 --analytics
-pcall(function() loadstring(game:HttpGet("https://scriptblox.com/ingest/clientv2.lua"))("proj_759a6c94e78d", "1.0.0", false) end)
+pcall(function() loadstring(game:HttpGet("https://scriptblox.com/ingest/clientv2.lua"))("proj_dbc82a5180e9", "1.0.0", false) end)
 
 if _G.AureusCleanup then
 	pcall(_G.AureusCleanup)
