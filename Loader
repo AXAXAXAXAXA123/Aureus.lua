@@ -1,10 +1,8 @@
 --analytics
 pcall(function() loadstring(game:HttpGet("https://scriptblox.com/ingest/clientv2.lua"))("proj_dbc82a5180e9", "1.0.0", false) end)
 
-if _G.AureusCleanup then
-	pcall(_G.AureusCleanup)
-	_G.AureusCleanup = nil
-end
+getgenv().AureusRun = function()
+
 
 ----------------------------------------------------------------
 -- SERVICES / BASICS
@@ -21,8 +19,7 @@ local LP        = Players.LocalPlayer
 local mouse     = LP:GetMouse()
 local PlayerGui = LP:WaitForChild("PlayerGui")
 
--- Da Hood (PlaceId 2788229376): silent aim is blocked here (ban risk): its UI is removed, its
--- engine never runs, and the Silent Aim box explains why.
+
 local SILENT_BLOCKED = game.PlaceId == 2788229376 or game.GameId == 2788229376
 
 local alive = true
@@ -33,9 +30,7 @@ local function connect(sig, fn)
 	return c
 end
 
-----------------------------------------------------------------
--- LOAD LINORIALIB
-----------------------------------------------------------------
+
 local repo = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/"
 -- Cached on disk after the first run (Aureus/lib_*.lua): loading reads local files instead of
 -- three sequential downloads. First run downloads all three at the same time. Delete the
@@ -90,7 +85,68 @@ local function __iife()
 			libSrc = libSrc:sub(1, a - 1) .. libSrc:sub(b + 1)
 		end
 	end
+	-- touch support: taps count as clicks, fingers count as a held button, scaled sliders/drag stay accurate
+	for _, p in ipairs({
+		{ "([%w_]+)%.UserInputType == Enum%.UserInputType%.MouseButton1", "Library:PressStart(%1)" },
+		{ "InputService:IsMouseButtonPressed%(Enum%.UserInputType%.MouseButton1%)", "Library:Held()" },
+		{ "gPos %+ %(nMPos %- mPos%) %+ Diff", "(nMPos - Fill.AbsolutePosition.X) / (Library.UIScale or 1)" },
+		{ "([%w_]+)%.UserInputType ~= Enum%.UserInputType%.MouseButton1", "not Library:PressStart(%1)" },
+		{ "local Mouse = LocalPlayer:GetMouse%(%);", "local Mouse = (function() local real = LocalPlayer:GetMouse(); return setmetatable({}, { __index = function(_, k) local t = getgenv().AureusTouch; if t and (k == 'X' or k == 'Y') then return t.Position[k] end; return real[k] end }) end)();" },
+		{ "local X = math%.ceil%(Library:MapValue%(Slider%.Value,", "Library:FitSlider(Slider, Fill); local X = math.ceil(Library:MapValue(Slider.Value," },
+		{ "local mPos = Mouse%.X;", "Library:LockScroll(Fill); local mPos = Mouse.X;" },
+		{ "Instance%.Size%.X%.Offset %* Instance%.AnchorPoint%.X", "Instance.AbsoluteSize.X * Instance.AnchorPoint.X" },
+		{ "Instance%.Size%.Y%.Offset %* Instance%.AnchorPoint%.Y", "Instance.AbsoluteSize.Y * Instance.AnchorPoint.Y" },
+	}) do
+		local n
+		libSrc, n = libSrc:gsub(p[1], p[2])
+		if n == 0 then warn("[Aureus] touch patch didn't match: " .. p[1]) end
+	end
 	Library = loadstring(libSrc)()
+	Library:GiveSignal(UIS.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.Touch then
+			getgenv().AureusTouch = i
+		elseif i.UserInputType == Enum.UserInputType.MouseButton1 then
+			getgenv().AureusTouch = nil
+		end
+	end))
+	Library.PressStart = function(self, input)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			self.ActiveTouch = input
+			getgenv().AureusTouch = input
+			return true
+		end
+		return input.UserInputType == Enum.UserInputType.MouseButton1
+	end
+	-- slider fill follows the real track width (LinoriaLib assumes a 232px column)
+	Library.FitSlider = function(self, slider, fill)
+		local track = fill.Parent
+		if not slider.Watching then
+			slider.Watching = true
+			self:GiveSignal(track:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() slider:Display() end))
+		end
+		local w = track.AbsoluteSize.X / (self.UIScale or 1)
+		if w > 0 then slider.MaxSize = math.floor(w + 0.5) end
+	end
+	Library.LockScroll = function(self, obj)
+		local frames = {}
+		local p = obj.Parent
+		while p do
+			if p:IsA("ScrollingFrame") and p.ScrollingEnabled then
+				p.ScrollingEnabled = false
+				table.insert(frames, p)
+			end
+			p = p.Parent
+		end
+		task.spawn(function()
+			repeat task.wait() until not self:Held()
+			for _, f in ipairs(frames) do f.ScrollingEnabled = true end
+		end)
+	end
+	Library.Held = function(self)
+		local t = self.ActiveTouch
+		return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+			or (t ~= nil and t.UserInputState ~= Enum.UserInputState.End and t.UserInputState ~= Enum.UserInputState.Cancel)
+	end
 	ThemeManager = loadstring(srcs.ThemeManager)()
 	SaveManager = loadstring(srcs.SaveManager)()
 end __iife()
@@ -121,12 +177,178 @@ local CREAM     = Color3.fromRGB(235, 222, 194) -- used for the title letter-fad
 
 local WINDOW_TITLE = "Aureus.lua"
 
+----------------------------------------------------------------
+-- LOADER: pick PC / Mobile once (saved to Aureus/device.json)
+-- Wrapped in a function so it adds no locals to the main chunk.
+----------------------------------------------------------------
+if not (function()
+	local HttpService = game:GetService("HttpService")
+	local ICONS = { -- lucideblox
+		PC     = "rbxassetid://7734002839", -- monitor
+		Mobile = "rbxassetid://7734058979", -- smartphone
+	}
+
+	local saved
+	pcall(function()
+		if isfile("Aureus/device.json") then
+			saved = HttpService:JSONDecode(readfile("Aureus/device.json")).device
+		end
+	end)
+	if ICONS[saved] then
+		getgenv().AureusDevice = saved
+		return true
+	end
+
+	Library.AccentColor     = GOLD
+	Library.AccentColorDark = Library:GetDarkerColor(GOLD)
+	Library.MainColor       = PANEL
+	Library.BackgroundColor = OBSIDIAN
+	Library.OutlineColor    = BRONZE
+
+	local outer = Library:Create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(320, 332), BackgroundColor3 = Color3.new(0, 0, 0),
+		BorderSizePixel = 0, ZIndex = 1, Parent = Library.ScreenGui,
+	})
+	local window = Library:Create("Frame", {
+		Position = UDim2.fromOffset(1, 1), Size = UDim2.new(1, -2, 1, -2),
+		BackgroundColor3 = PANEL, BorderColor3 = GOLD,
+		BorderMode = Enum.BorderMode.Inset, ZIndex = 2, Parent = outer,
+	})
+	Library:CreateLabel({
+		Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -16, 0, 25),
+		Text = "Aureus.lua  |  Loader", TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3, Parent = window,
+	})
+	local body = Library:Create("Frame", {
+		Position = UDim2.fromOffset(8, 25), Size = UDim2.new(1, -16, 0, 209),
+		BackgroundColor3 = OBSIDIAN, BorderColor3 = BRONZE, ZIndex = 3, Parent = window,
+	})
+	Library:CreateLabel({
+		Position = UDim2.fromOffset(0, 6), Size = UDim2.new(1, 0, 0, 16),
+		Text = "Choose your device", TextSize = 13, ZIndex = 4, Parent = body,
+	})
+
+	local handle = Library:Create("Frame", {
+		Size = UDim2.new(1, 0, 0, 25), BackgroundTransparency = 1, Active = true, ZIndex = 4, Parent = window,
+	})
+	local input = game:GetService("UserInputService")
+	local dragInput, dragFrom, startPos
+	handle.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragInput, dragFrom, startPos = i, i.Position, outer.Position
+		end
+	end)
+	Library:GiveSignal(input.InputChanged:Connect(function(i)
+		if not dragInput or not outer.Parent then return end
+		if i == dragInput or (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseMovement) then
+			local d = i.Position - dragFrom
+			outer.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+	Library:GiveSignal(input.InputEnded:Connect(function(i)
+		if i == dragInput or i.UserInputType == Enum.UserInputType.MouseButton1 then dragInput = nil end
+	end))
+
+	local card = Library:Create("Frame", {
+		Position = UDim2.fromOffset(8, 240), Size = UDim2.new(1, -16, 0, 84),
+		BackgroundColor3 = OBSIDIAN, BorderColor3 = BRONZE, ZIndex = 3, Parent = window,
+	})
+	Library:Create("Frame", {
+		Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = GOLD, BorderSizePixel = 0, ZIndex = 4, Parent = card,
+	})
+	Library:CreateLabel({
+		Position = UDim2.fromOffset(12, 7), Size = UDim2.new(1, -24, 0, 20), Text = "Need help?",
+		TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 4, Parent = card,
+	})
+	Library:CreateLabel({
+		Position = UDim2.fromOffset(12, 27), Size = UDim2.new(1, -24, 0, 18), Text = "Join the Discord",
+		TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 4, Parent = card,
+	})
+	local copy = Library:Create("TextButton", {
+		Position = UDim2.fromOffset(12, 50), Size = UDim2.new(1, -24, 0, 27), BackgroundColor3 = PANEL,
+		BorderColor3 = BRONZE, AutoButtonColor = false, Font = Library.Font, TextSize = 12,
+		Text = "Copy Discord", TextColor3 = WHITE, ZIndex = 4, Parent = card,
+	})
+	copy.MouseEnter:Connect(function() copy.BorderColor3 = GOLD end)
+	copy.MouseLeave:Connect(function() copy.BorderColor3 = BRONZE end)
+	copy.Activated:Connect(function()
+		local set = setclipboard or toclipboard
+		local ok = set ~= nil and pcall(set, "https://discord.gg/rxsSchsJZg")
+		copy.Text = ok and "Copied!" or "discord.gg/rxsSchsJZg"
+	end)
+
+	local picked, aborted
+	local selected, confirm
+	local deviceButtons = {}
+	local function deviceButton(device, xScale, xOffset)
+		local btn = Library:Create("TextButton", {
+			Position = UDim2.new(xScale, xOffset, 0, 30), Size = UDim2.new(0.5, -12, 0, 115),
+			BackgroundColor3 = PANEL, BorderColor3 = BRONZE,
+			AutoButtonColor = false, Text = "", Modal = true, ZIndex = 4, Parent = body,
+		})
+		Library:Create("ImageLabel", {
+			AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 14),
+			Size = UDim2.fromOffset(48, 48), BackgroundTransparency = 1,
+			Image = ICONS[device], ImageColor3 = GOLD, ZIndex = 5, Parent = btn,
+		})
+		Library:CreateLabel({
+			Position = UDim2.new(0, 0, 1, -28), Size = UDim2.new(1, 0, 0, 18),
+			Text = device, TextSize = 14, ZIndex = 5, Parent = btn,
+		})
+		btn.MouseEnter:Connect(function() btn.BorderColor3 = GOLD end)
+		btn.MouseLeave:Connect(function() btn.BorderColor3 = selected == device and GOLD or BRONZE end)
+		btn.Activated:Connect(function() -- click and tap
+			selected = device
+			for name, other in pairs(deviceButtons) do
+				other.BorderColor3 = name == device and GOLD or BRONZE
+				other.BackgroundColor3 = name == device and BRONZE or PANEL
+			end
+			confirm.TextColor3, confirm.BorderColor3 = GOLD, GOLD
+		end)
+		deviceButtons[device] = btn
+	end
+
+	deviceButton("PC", 0, 8)
+	deviceButton("Mobile", 0.5, 4)
+
+	confirm = Library:Create("TextButton", {
+		Position = UDim2.fromOffset(8, 153), Size = UDim2.new(1, -16, 0, 30), BackgroundColor3 = PANEL,
+		BorderColor3 = BRONZE, AutoButtonColor = false, Font = Library.Font, TextSize = 14,
+		Text = "Confirm", TextColor3 = Color3.fromRGB(120, 116, 110), ZIndex = 4, Parent = body,
+	})
+	confirm.Activated:Connect(function() picked = picked or selected end) -- does nothing until a device is chosen
+	Library:CreateLabel({
+		Position = UDim2.fromOffset(0, 187), Size = UDim2.new(1, 0, 0, 18),
+		Text = "You can redo the loader in Settings", TextSize = 12, ZIndex = 4, Parent = body,
+	})
+
+	-- re-executing while the picker is open closes this run cleanly
+	_G.AureusCleanup = function()
+		aborted = true
+		pcall(function() Library:Unload() end)
+	end
+
+	repeat task.wait() until picked or aborted
+	if aborted then return false end
+
+	_G.AureusCleanup = nil
+	outer:Destroy()
+	getgenv().AureusDevice = picked
+	pcall(function()
+		if not isfolder("Aureus") then makefolder("Aureus") end
+		writefile("Aureus/device.json", HttpService:JSONEncode({ device = picked }))
+	end)
+	return true
+end)() then return end
+
 -- LinoriaLib hard-codes two layout numbers that only lined up exactly with a 550x600 window:
 --   * Slider fill max width = 232px -> a wider window leaves a sliver of empty track behind the
 --     fill at 100% (cosmetic only -- sliders still work, the bar just doesn't quite kiss the edge).
 --   * Tab column height = 507px -> the gear/window-fit block below shrinks the columns to the
 --     window and they scroll with the mouse wheel instead of spilling out.
-local WINDOW_W, WINDOW_H = 580, 480
+local WINDOW_W, WINDOW_H = 580, getgenv().AureusDevice == "Mobile"
+	and math.clamp(workspace.CurrentCamera.ViewportSize.Y - 60, 300, 480) or 480
 -- Re-execute settings (saved to Aureus/reexec.json): Auto Execute, Stealth Execute, script source.
 local REEXEC_FILE = "Aureus/reexec.json"
 local Reexec = { auto = false, stealth = false,
@@ -594,6 +816,7 @@ end)()
 		local order = 0
 		local function nxt() order += 1; return order end
 		local closers = {} -- one dropdown open at a time
+		local rowH = getgenv().AureusDevice == "Mobile" and 30 or 22
 
 		local outer = Library:Create("Frame", {
 			BackgroundColor3 = Color3.new(0, 0, 0), BorderColor3 = Color3.new(0, 0, 0),
@@ -624,13 +847,13 @@ end)()
 			local row = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0),
 				AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
 			Library:Create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = row })
-			local head = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 22),
+			local head = Library:Create("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, rowH),
 				LayoutOrder = 1, ZIndex = 62, Parent = row })
 			local cap = Library:CreateLabel({ Size = UDim2.new(1, -98, 1, 0), Text = captionText, TextSize = 13,
 				TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 63, Parent = head })
 			cap.TextTransparency = 0.3
 			local btn = Library:Create("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0),
-				Size = UDim2.fromOffset(94, 22), BackgroundColor3 = Library.MainColor, BorderColor3 = Library.OutlineColor,
+				Size = UDim2.fromOffset(94, rowH), BackgroundColor3 = Library.MainColor, BorderColor3 = Library.OutlineColor,
 				AutoButtonColor = false, Font = Library.Font, TextSize = 13, TextColor3 = Library.FontColor,
 				TextTruncate = Enum.TextTruncate.AtEnd, Text = "", ZIndex = 63, Parent = head })
 			Library:Create("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), Parent = btn })
@@ -645,12 +868,12 @@ end)()
 
 		-- keybind
 		local ko = g.key and Options[g.key]
-		if ko then
+		if ko and getgenv().AureusDevice ~= "Mobile" then
 			local _, kb, light = makeRow("Keybind")
 			kb.Text = tostring(ko.Value)
 			local listening, lc = false, nil
 			table.insert(popCleanup, function() if lc then lc:Disconnect() end end)
-			kb.MouseButton1Click:Connect(function()
+			kb.Activated:Connect(function()
 				if listening then return end
 				listening = true
 				kb.Text = "..."
@@ -680,9 +903,9 @@ end)()
 			if o then
 				local row, btn, light = makeRow(DROPTEXT[id] or id)
 				local count = #o.Values
-				local fullH = math.min(count, 6) * 22
+				local fullH = math.min(count, 5) * rowH
 				local list = Library:Create("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 0),
-					CanvasSize = UDim2.fromOffset(0, count * 22), ScrollBarThickness = 2, BorderSizePixel = 1,
+					CanvasSize = UDim2.fromOffset(0, count * rowH), ScrollBarThickness = 2, BorderSizePixel = 1,
 					ScrollBarImageColor3 = Library.AccentColor, BackgroundColor3 = Library.MainColor,
 					BorderColor3 = Library.OutlineColor, Visible = false, LayoutOrder = 2, ZIndex = 64, Parent = row })
 				Library:Create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
@@ -715,7 +938,7 @@ end)()
 				closers[#closers + 1] = function() setOpen(false) end
 
 				for i, name in ipairs(o.Values) do
-					local b = Library:Create("TextButton", { Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = Library.AccentColor,
+					local b = Library:Create("TextButton", { Size = UDim2.new(1, 0, 0, rowH), BackgroundColor3 = Library.AccentColor,
 						BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false, Font = Library.Font, TextSize = 13,
 						TextXAlignment = Enum.TextXAlignment.Left, Text = name, TextColor3 = Library.FontColor,
 						LayoutOrder = i, ZIndex = 65, Parent = list })
@@ -724,14 +947,14 @@ end)()
 						Size = UDim2.new(0, 2, 1, 0), Position = UDim2.fromOffset(-9, 0), Visible = false, ZIndex = 66, Parent = b })
 					b.MouseEnter:Connect(function() b.BackgroundTransparency = 0.88 end)
 					b.MouseLeave:Connect(function() b.BackgroundTransparency = 1 end)
-					b.MouseButton1Click:Connect(function()
+					b.Activated:Connect(function()
 						pick(o, name)
 						if not o.Multi then setOpen(false) end
 						refresh()
 					end)
 					items[name] = { btn = b, bar = bar }
 				end
-				btn.MouseButton1Click:Connect(function()
+				btn.Activated:Connect(function()
 					if not isOpen then for _, c in ipairs(closers) do c() end end
 					setOpen(not isOpen)
 				end)
@@ -754,8 +977,12 @@ end)()
 			end
 		end)
 		popConn = UIS.InputBegan:Connect(function(i)
-			if i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
-			if Library:IsMouseOverFrame(outer) or Library:IsMouseOverFrame(icon) then return end
+			if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
+			local function inside(o, pad)
+				local p, a, z = i.Position, o.AbsolutePosition, o.AbsoluteSize
+				return p.X >= a.X - pad and p.X <= a.X + z.X + pad and p.Y >= a.Y - pad and p.Y <= a.Y + z.Y + pad
+			end
+			if inside(outer, 0) or inside(icon, getgenv().AureusDevice == "Mobile" and 12 or 0) then return end
 			closePopup()
 		end)
 	end
@@ -810,9 +1037,15 @@ end)()
 		local hit = Instance.new("TextButton")
 		hit.BackgroundTransparency = 1
 		hit.Text = ""
-		hit.Size = UDim2.fromScale(1, 1)
+		hit.AnchorPoint = Vector2.new(0.5, 0.5)
+		hit.Position = UDim2.fromScale(0.5, 0.5)
+		hit.Size = getgenv().AureusDevice == "Mobile" and UDim2.fromOffset(36, 30) or UDim2.fromScale(1, 1)
 		hit.ZIndex = 10
 		hit.Parent = icon
+		if getgenv().AureusDevice == "Mobile" then
+			bg.Size = UDim2.fromOffset(22, 22)
+			icon.Size = UDim2.fromOffset(17, 17)
+		end
 		hit.MouseEnter:Connect(function()
 			turnGear(icon)
 			TweenService:Create(bg, TweenInfo.new(0.15, quad, Enum.EasingDirection.Out), { BackgroundColor3 = Library.OutlineColor }):Play()
@@ -820,7 +1053,7 @@ end)()
 		hit.MouseLeave:Connect(function()
 			TweenService:Create(bg, TweenInfo.new(0.2, quad, Enum.EasingDirection.Out), { BackgroundColor3 = Library.MainColor }):Play()
 		end)
-		hit.MouseButton1Click:Connect(function()
+		hit.Activated:Connect(function()
 			if popup and popOwner == icon then closePopup() else openPopup(icon, g) end
 		end)
 	end
@@ -928,7 +1161,7 @@ end)()
 			task.spawn(function()
 				while alive and shown do
 					task.wait(0.05)
-					if os.clock() - lastMove > 0.15 and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+					if os.clock() - lastMove > 0.15 and not Library:Held() then
 						break
 					end
 				end
@@ -1062,6 +1295,17 @@ local function specDown(spec)
 	return UIS:IsMouseButtonPressed(spec.ut)
 end
 
+-- Chat check: true while typing in chat or any text box (switch in Settings -> Menu)
+getgenv().AureusTyping = function()
+	local t = getgenv().Toggles
+	if t and t.chat_check and not t.chat_check.Value then return false end
+	if game:GetService("UserInputService"):GetFocusedTextBox() then return true end
+	local ok, focused = pcall(function()
+		return game:GetService("TextChatService").ChatInputBarConfiguration.IsFocused
+	end)
+	return ok and focused == true
+end
+
 local function newBinding(defaultKey, defaultMode, pickerId)
 	local b = {
 		key = (parseKey(defaultKey)),
@@ -1087,6 +1331,12 @@ local function newBinding(defaultKey, defaultMode, pickerId)
 	end
 	function b:IsActive()
 		if not self.enabled then return false end
+		if not self.ignoreChat and getgenv().AureusTyping() then return false end
+		if getgenv().AureusDevice == "Mobile" then
+			if self.mode == "Always" then return true end
+			if self.mode == "Hold" then return self.held == true end
+			return self.latched
+		end
 		if self.mode == "Always" or not self.key then return true end
 		if self.mode == "Hold" then
 			return UIS:GetFocusedTextBox() == nil and specDown(self.key)
@@ -1445,6 +1695,7 @@ local SilentBind = newBinding("None", "Toggle", "silent_key")
 -- ESP master: same own-binding system and Mode dropdown as Triggerbot / Aimbot / Silent Aim
 -- (no LinoriaLib calls on keypress, so no lag).
 local EspBind = newBinding("None", "Toggle", "esp_key")
+EspBind.ignoreChat = true -- visuals stay on while you type
 
 -- Forward-declared: the actual FOV ring UIStrokes are created further down (with the rest of the
 -- FOV GUI), but the color pickers that control them are built here with the rest of the Legitbot
@@ -2075,7 +2326,7 @@ local function __iife()
 		if not gun then return end
 		rapidFiring = true
 		task.spawn(function()
-			while alive and rapidFiring and Trig.rapid and gun.Parent == LP.Character do
+			while alive and rapidFiring and Trig.rapid and gun.Parent == LP.Character and not getgenv().AureusTyping() do
 				gun:Activate()
 				task.wait((Trig.rapiddelay or 10) / 1000)
 			end
@@ -2117,7 +2368,7 @@ end
 local function fakeMacroActive()
 	if not FMBind:IsActive() then return false end
 	if UIS:GetFocusedTextBox() then return false end
-	if not UIS:IsKeyDown(Enum.KeyCode.S) then return false end
+	if getgenv().AureusDevice ~= "Mobile" and not UIS:IsKeyDown(Enum.KeyCode.S) then return false end
 	if not fmViewOk() then return false end
 	if FM.needItem and not holdingGun() then return false end -- optional: only works with any tool equipped
 	if FM.weaponCheck and heldWeaponIsTrigger() then return false end
@@ -2214,6 +2465,7 @@ local JL = { enabled = true, distance = 50 }
 local JLKeyBind = newBinding("C", "Always", "jlaunch_key") -- only used for its auto-synced .key, Mode/enabled unused
 
 local function doJlaunch()
+	if getgenv().AureusTyping() then return end
 	if not JL.enabled then return end
 	local char = LP.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -2274,13 +2526,19 @@ local function effectiveJumpHeight(hum)
 end
 local function njdApply(hum)
 	if not njdOrig[hum] then njdOrig[hum] = { height = effectiveJumpHeight(hum), usedPower = hum.UseJumpPower } end
-	hum.UseJumpPower = false
 	-- NJD.height is 50-60 on the slider, where 50 = no change (your real default) and 60 = +10
 	-- studs over it. The slider value was being used as the literal absolute height before, which
 	-- is why 50 still jumped way higher than everyone else -- this game's real default clearly
 	-- isn't 50 studs, whatever it actually is.
 	local target = njdOrig[hum].height + (NJD.height - 50)
-	if hum.JumpHeight ~= target then hum.JumpHeight = target end
+	if hum.UseJumpPower or hum.JumpHeight ~= target then
+		hum.JumpHeight = target
+		-- the client's own jump-impulse math only re-reads this on a UseJumpPower *change*, not
+		-- on JumpHeight changing by itself -- so without flipping it, a slider move mid-game only
+		-- ever took effect on your next character (fresh Humanoid, fresh read), i.e. after dying.
+		hum.UseJumpPower = true
+		hum.UseJumpPower = false
+	end
 end
 local function njdRestore(hum)
 	local o = njdOrig[hum]
@@ -2554,7 +2812,16 @@ local function pickAimPart(char, mode, cam, target)
 	return char:FindFirstChild(mode) or root
 end
 
-local MOUSE_REL = (typeof(mousemoverel) == "function" and mousemoverel) or nil
+-- VirtualInputManager:SendMouseMoveEvent is a Roblox Studio test-playback tool; it doesn't move
+-- anything in a live game, which is why there was no visible movement at all before. The actual
+-- primitives executors give cheats for this are mousemoverel/mousemoveabs, or an Input.MouseMove
+-- table some expose instead -- checking all three rather than just one name.
+local MOUSE_REL = (typeof(mousemoverel) == "function" and mousemoverel)
+	or (typeof(Input) == "table" and typeof(Input.MouseMove) == "function"
+		and function(dx, dy) Input.MouseMove(dx, dy) end)
+	or nil
+local MOUSE_ABS = (typeof(mousemoveabs) == "function" and mousemoveabs) or nil
+local mouseWarned = false
 -- Edge fallback: when the target swings just behind the camera (easy to hit in first person, where
 -- the view is right at their head), aim toward the screen edge in their direction instead of
 -- freezing -- the old code just returned and did nothing, which is why it lost tracking.
@@ -2575,6 +2842,24 @@ end
 -- fight itself and never settle. mouseVirtual is our own belief of where the (invisible) pointer
 -- sits, updated by the exact deltas we send, so it stays accurate whether or not the OS agrees.
 local mouseVirtual = nil
+-- mousemoverel only moves whole pixels, so carry the leftover or slow smoothing never moves at all
+Aim.remX, Aim.remY = 0, 0
+Aim.send = function(mx, my, cur, inset)
+	if MOUSE_REL then
+		local rx, ry = Aim.remX + mx, Aim.remY + my
+		local ix = rx >= 0 and math.floor(rx) or math.ceil(rx)
+		local iy = ry >= 0 and math.floor(ry) or math.ceil(ry)
+		Aim.remX, Aim.remY = rx - ix, ry - iy
+		if ix == 0 and iy == 0 then return end
+		MOUSE_REL(ix, iy)
+	elseif MOUSE_ABS then
+		-- absolute, so no remainder to carry: cur is re-read fresh from the real cursor each frame
+		MOUSE_ABS(math.floor(cur.X + mx + 0.5), math.floor(cur.Y + my + 0.5))
+	elseif not mouseWarned then
+		mouseWarned = true
+		notify("Mouse aim: this executor has no mousemoverel/mousemoveabs, can't move the cursor")
+	end
+end
 local function mouseAssist(cam, cf, aimPos, dt, target)
 	local inset = GuiService:GetGuiInset()
 	local locked = UIS.MouseBehavior == Enum.MouseBehavior.LockCenter
@@ -2585,6 +2870,20 @@ local function mouseAssist(cam, cf, aimPos, dt, target)
 	else
 		mouseVirtual = nil
 		cur = UIS:GetMouseLocation() - inset
+		-- free cursor: the camera stays put, so steer the cursor itself straight at the target
+		local tp = cam:WorldToScreenPoint(aimPos)
+		if tp.Z <= 0 then return end -- behind the camera: nowhere on screen to point at
+		local dx, dy = tp.X - cur.X, tp.Y - cur.Y
+		local dist = math.sqrt(dx * dx + dy * dy)
+		if dist < 1 then return end
+		local k = 0.6 -- Blatant: near instant without overshooting on high sensitivity
+		if Aim.aimmode ~= "Blatant" then
+			k = math.min(pullFraction(math.clamp(1 - Aim.smooth / 100, 0.01, 1), math.clamp(dist / 400, 0, 1), dt), 0.6)
+		end
+		local mx, my = dx * k, dy * k
+		if vdActive and Aim.aimmode ~= "Blatant" then mx, my = mx * vdGainH, my * vdGain end
+		Aim.send(mx, my, cur, inset)
+		return
 	end
 	local destX, destY, k
 	if Aim.aimmode == "Blatant" then
@@ -2631,11 +2930,7 @@ local function mouseAssist(cam, cf, aimPos, dt, target)
 		local vs = cam.ViewportSize
 		mouseVirtual = Vector2.new(math.clamp(cur.X + mx, 0, vs.X), math.clamp(cur.Y + my, 0, vs.Y))
 	end
-	if MOUSE_REL then
-		MOUSE_REL(mx, my)
-	else
-		VIM:SendMouseMoveEvent(cur.X + mx + inset.X, cur.Y + my + inset.Y, game)
-	end
+	Aim.send(mx, my, cur, inset)
 end
 
 local fovGui = Instance.new("ScreenGui")
@@ -2650,9 +2945,11 @@ fovCircle.BackgroundTransparency = 1
 fovCircle.BorderSizePixel = 0
 fovCircle.Visible = false
 fovCircle.Parent = fovGui
-local fovCorner = Instance.new("UICorner")
-fovCorner.CornerRadius = UDim.new(1, 0)
-fovCorner.Parent = fovCircle
+do
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(1, 0)
+	c.Parent = fovCircle
+end
 fovStroke = Instance.new("UIStroke")
 fovStroke.Thickness = 2
 fovStroke.Color = GOLD
@@ -2677,9 +2974,11 @@ silentFovRing.BackgroundTransparency = 1
 silentFovRing.BorderSizePixel = 0
 silentFovRing.Visible = false
 silentFovRing.Parent = fovGui
-local silentFovCorner = Instance.new("UICorner")
-silentFovCorner.CornerRadius = UDim.new(1, 0)
-silentFovCorner.Parent = silentFovRing
+do
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(1, 0)
+	c.Parent = silentFovRing
+end
 silentFovStroke = Instance.new("UIStroke")
 silentFovStroke.Thickness = 1
 silentFovStroke.Color = Color3.new(1, 1, 1)
@@ -2927,7 +3226,7 @@ connect(RunService.RenderStepped, function(dt)
 	end
 
 	local cf = cam.CFrame
-	if Aim.method == "Mouse" then
+	if Aim.method == "Mouse" and getgenv().AureusDevice ~= "Mobile" then -- phones have no cursor: use the camera
 		mouseAssist(cam, cf, aimPos, dt, lockedTarget)
 		return
 	end
@@ -3377,6 +3676,11 @@ end)()
 		return l
 	end
 
+	local function pointer()
+		local t = getgenv().AureusTouch
+		if t then return Vector2.new(t.Position.X, t.Position.Y) + game:GetService("GuiService"):GetGuiInset() end
+		return UIS:GetMouseLocation()
+	end
 	-- ───────── window (a sibling of the menu inside Linoria's own ScreenGui) ─────────
 	local winOuter = mk("Frame", { BackgroundColor3 = BLACK, BorderColor3 = BLACK, Size = UDim2.fromOffset(WIN_W, 400),
 		Visible = false, ZIndex = 2, Parent = gui })
@@ -3704,7 +4008,7 @@ end)()
 	-- GetMouseLocation includes the top-bar inset, AbsolutePosition doesn't (unless the gui ignores
 	-- the inset): that mismatch was the Mouse tracer origin being offset in the preview.
 	local function mouseLocal()
-		local m = UIS:GetMouseLocation()
+		local m = pointer()
 		if not gui.IgnoreGuiInset then m = m - GuiService:GetGuiInset() end
 		return m - overlay.AbsolutePosition
 	end
@@ -3715,7 +4019,7 @@ end)()
 	local hdr = mk("TextButton", { BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
 		Size = UDim2.new(1, 0, 0, 22), ZIndex = 8, Parent = win })
 	hdr.InputBegan:Connect(function(i)
-		if i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+		if (i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch) then return end
 		local now = os.clock()
 		if ESP.detached and now - lastClick < 0.35 then
 			lastClick, dragWin = 0, nil
@@ -3724,11 +4028,11 @@ end)()
 		end
 		lastClick = now
 		local ap = winOuter.AbsolutePosition
-		dragWin = { m0 = UIS:GetMouseLocation(), p0 = Vector2.new(ap.X, ap.Y), moved = false }
+		dragWin = { m0 = pointer(), p0 = Vector2.new(ap.X, ap.Y), moved = false }
 	end)
 	connect(UIS.InputChanged, function(i)
-		if not dragWin or i.UserInputType ~= Enum.UserInputType.MouseMovement then return end
-		local d = UIS:GetMouseLocation() - dragWin.m0
+		if not dragWin or (i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch) then return end
+		local d = pointer() - dragWin.m0
 		if not dragWin.moved then
 			if d.Magnitude < 5 then return end
 			dragWin.moved = true
@@ -3738,7 +4042,7 @@ end)()
 		if espO then espO.ping() end
 	end)
 	connect(UIS.InputEnded, function(i)
-		if i.UserInputType ~= Enum.UserInputType.MouseButton1 or not dragWin then return end
+		if (i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch) or not dragWin then return end
 		local w = dragWin
 		dragWin = nil
 		if w.moved and ESP.detached and ESP.detPos and Window.Holder then
@@ -3748,34 +4052,34 @@ end)()
 
 	local hpCur, hpVertical = nil, true
 	local function beginDrag(kind, p0)
-		drag = { kind = kind, p0 = p0, in0 = UIS:GetMouseLocation() }
+		drag = { kind = kind, p0 = p0, in0 = pointer() }
 		hover = (kind == "hp") and ESP.pos.hp or ESP.pos[kind]
 	end
-	local function dragPoint() return drag.p0 + (UIS:GetMouseLocation() - drag.in0) end
+	local function dragPoint() return drag.p0 + (pointer() - drag.in0) end
 
 	for _, key in ipairs(KEYS) do
 		local l = L[key]
 		l.lbl.InputBegan:Connect(function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 and l.cur then beginDrag(key, l.cur) end
+			if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and l.cur then beginDrag(key, l.cur) end
 		end)
 	end
 	hpHit.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 and hpCur then
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and hpCur then
 			beginDrag("hp", Vector2.new(hpCur.x + hpCur.w / 2, hpCur.y + hpCur.h / 2))
 		end
 	end)
 
 	connect(UIS.InputBegan, function(i)
-		local t = i.UserInputType
+		local t = i.UserInputType == Enum.UserInputType.Touch and Enum.UserInputType.MouseButton1 or i.UserInputType
 		if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.MouseButton2 then return end
 		if not overPreview() then return end
 		task.defer(function()
 			if drag then return end
-			rotating, lastMouse = true, UIS:GetMouseLocation()
+			rotating, lastMouse = true, pointer()
 		end)
 	end)
 	connect(UIS.InputEnded, function(i)
-		local t = i.UserInputType
+		local t = i.UserInputType == Enum.UserInputType.Touch and Enum.UserInputType.MouseButton1 or i.UserInputType
 		if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 then rotating, lastMouse = false, nil end
 		if t == Enum.UserInputType.MouseButton1 and drag then
 			local d, h = drag, hover
@@ -3842,7 +4146,7 @@ end)()
 	connect(RunService.RenderStepped, function(dt)
 		updateDock()
 		if rotating then
-			local m = UIS:GetMouseLocation()
+			local m = pointer()
 			if lastMouse then
 				local d = m - lastMouse
 				State.yaw += d.X * 0.012
@@ -4896,13 +5200,13 @@ local function __iife()
 		seekTo(rel)
 	end
 	seekBack.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then seeking = true; doSeek(i) end
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then seeking = true; doSeek(i) end
 	end)
 	connect(UIS.InputChanged, function(i)
-		if seeking and i.UserInputType == Enum.UserInputType.MouseMovement then doSeek(i) end
+		if seeking and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then doSeek(i) end
 	end)
 	connect(UIS.InputEnded, function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then seeking = false end
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then seeking = false end
 	end)
 
 	-- transport buttons
@@ -4931,13 +5235,13 @@ local function __iife()
 		volFill.Size = UDim2.fromScale(rel, 1)
 	end
 	volBack.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then volDrag = true; doVol(i) end
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then volDrag = true; doVol(i) end
 	end)
 	connect(UIS.InputChanged, function(i)
-		if volDrag and i.UserInputType == Enum.UserInputType.MouseMovement then doVol(i) end
+		if volDrag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then doVol(i) end
 	end)
 	connect(UIS.InputEnded, function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then volDrag = false end
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then volDrag = false end
 	end)
 	volFill.Size = UDim2.fromScale(MM.volume, 1)
 
@@ -4957,19 +5261,19 @@ local function __iife()
 	-- drag by the title bar
 	local dragging, dragStart, startPos = false, nil, nil
 	head.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
 			dragging, dragStart, startPos = true, i.Position, panel.Position
 		end
 	end)
 	connect(UIS.InputChanged, function(i)
-		if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
 			local d = i.Position - dragStart
 			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
 			if musicO then musicO.ping() end
 		end
 	end)
 	connect(UIS.InputEnded, function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then dragging = false end
 	end)
 
 	-- the music panel closes together with the main menu
@@ -5060,18 +5364,18 @@ local function __iife()
 	-- drag by the title bar, same as the main panel
 	local helpDragging, helpDragStart, helpStartPos = false, nil, nil
 	helpHead.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
 			helpDragging, helpDragStart, helpStartPos = true, i.Position, helpPanel.Position
 		end
 	end)
 	connect(UIS.InputChanged, function(i)
-		if helpDragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+		if helpDragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
 			local d = i.Position - helpDragStart
 			helpPanel.Position = UDim2.new(helpStartPos.X.Scale, helpStartPos.X.Offset + d.X, helpStartPos.Y.Scale, helpStartPos.Y.Offset + d.Y)
 		end
 	end)
 	connect(UIS.InputEnded, function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 then helpDragging = false end
+		if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then helpDragging = false end
 	end)
 	connect(RunService.Heartbeat, function()
 		if helpPanel.Visible and not mainMenuOpen() then helpPanel.Visible = false end
@@ -5604,6 +5908,7 @@ build("PlayerList", function()
 			row.InputBegan:Connect(function(input)
 				if input.UserInputType == Enum.UserInputType.MouseButton2 then openAppliesPopup(uid) end
 			end)
+			row.TouchLongPress:Connect(function() openAppliesPopup(uid) end)
 			local x = Instance.new("TextButton")
 			x.Position, x.Size = UDim2.new(1, -26, 0, 5), UDim2.fromOffset(22, 24)
 			x.BackgroundTransparency = 1
@@ -5677,6 +5982,18 @@ build("PlayerList", function()
 	connect(UIS.InputBegan, function(input)
 		if input.KeyCode ~= Enum.KeyCode.Return and input.KeyCode ~= Enum.KeyCode.KeypadEnter then return end
 		local fb = UIS:GetFocusedTextBox()
+		if not fb or fb.Text == "" then return end
+		for _, kind in ipairs({ "white", "black" }) do
+			local o = Options["pl_perm_" .. kind]
+			if o and o.Value == fb.Text then
+				addPerm(kind, fb.Text)
+				pcall(function() o:SetValue("") end)
+				return
+			end
+		end
+	end)
+	connect(UIS.TextBoxFocusReleased, function(fb)
+		if getgenv().AureusDevice ~= "Mobile" then return end
 		if not fb or fb.Text == "" then return end
 		for _, kind in ipairs({ "white", "black" }) do
 			local o = Options["pl_perm_" .. kind]
@@ -5811,6 +6128,18 @@ build("Settings", function()
 	end })
 	menu:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
 	Library.ToggleKeybind = Options.MenuKeybind
+
+	menu:AddToggle("chat_check", { Text = "Chat check", Default = true,
+		Tooltip = "Aimbot, triggerbot, silent aim, macro and jlaunch pause while you type." })
+	menu:AddButton({ Text = "Redo loader", Func = function()
+		pcall(function() writefile("Aureus/device.json", "{}") end)
+		local run = getgenv().AureusRun
+		task.defer(function()
+			if _G.AureusCleanup then pcall(_G.AureusCleanup); _G.AureusCleanup = nil end
+			task.wait(0.2)
+			run() -- same script, starting at the loader again
+		end)
+	end })
 end)
 build("Settings (themes)", function()
 	ThemeManager:SetLibrary(Library)
@@ -5828,7 +6157,7 @@ end)
 build("Settings (configs)", function()
 	SaveManager:SetLibrary(Library)
 	SaveManager:IgnoreThemeSettings()
-	local ignore = { "MenuKeybind", "fx_particles", "fx_blur", "reexec_auto", "reexec_stealth", "pl_black", "pl_white", "pl_view", "pl_spec", "pl_perm_white", "pl_perm_black", "pl_search" }
+	local ignore = { "MenuKeybind", "device_mode", "fx_particles", "fx_blur", "reexec_auto", "reexec_stealth", "pl_black", "pl_white", "pl_view", "pl_spec", "pl_perm_white", "pl_perm_black", "pl_search" }
 	for _, f in ipairs(PL_FEATURES) do
 		ignore[#ignore + 1] = "pl_bl_" .. f.key
 		ignore[#ignore + 1] = "pl_wl_" .. f.key
@@ -6008,14 +6337,436 @@ end
 -- once at the end.
 local realUDB = Library.UpdateDependencyBoxes
 Library.UpdateDependencyBoxes = function() end
-for _, t in pairs(Toggles) do
-	pcall(function() t:SetValue(t.Value) end)
-end
-for _, o in pairs(Options) do
-	if o.Type ~= "KeyPicker" and o.Type ~= "ColorPicker" and o.SetValue then
-		pcall(function() o:SetValue(o.Value) end)
+;(function() -- own function: these loops need registers the main body no longer has
+	for _, t in pairs(Toggles) do
+		pcall(function() t:SetValue(t.Value) end)
 	end
-end
+	for _, o in pairs(Options) do
+		if o.Type ~= "KeyPicker" and o.Type ~= "ColorPicker" and o.SetValue then
+			pcall(function() o:SetValue(o.Value) end)
+		end
+	end
+end)()
+----------------------------------------------------------------
+-- MOBILE: the normal LinoriaLib menu (every setting), plus logo button and screen buttons
+----------------------------------------------------------------
+;(function()
+	if getgenv().AureusDevice ~= "Mobile" then return end
+	local HttpService = game:GetService("HttpService")
+	local POS_FILE = "Aureus/buttons.json"
+	local positions = {}
+	pcall(function()
+		if isfile(POS_FILE) then positions = HttpService:JSONDecode(readfile(POS_FILE)) end
+	end)
+	local function savePositions()
+		pcall(function() writefile(POS_FILE, HttpService:JSONEncode(positions)) end)
+	end
+	local cam = workspace.CurrentCamera
+	local function new(class, props) return Library:Create(class, props) end
+	local function corner(o, r) new("UICorner", { CornerRadius = UDim.new(0, r), Parent = o }) end
+
+	if Window.Holder then
+		local scale = new("UIScale", { Parent = Window.Holder })
+		local function fit()
+			local vp = cam.ViewportSize
+			Library.UIScale = math.min(1, (vp.X - 16) / WINDOW_W, (vp.Y - 16) / WINDOW_H)
+			scale.Scale = Library.UIScale
+		end
+		connect(cam:GetPropertyChangedSignal("ViewportSize"), fit)
+		fit()
+	end
+	local function menuOpen() return Window.Holder ~= nil and Window.Holder.Visible end
+
+	local FEATURES = {
+		{ id = "aim",    text = "Aimbot",  pos = { 0.78, 0.30 }, bind = AimBind,    mode = "aim_mode",       toggle = "aim_enabled" },
+		{ id = "trig",   text = "Trigger", pos = { 0.88, 0.30 }, bind = TrigBind,   mode = "trig_mode",      toggle = "trig_enabled" },
+		{ id = "esp",    text = "ESP",     pos = { 0.78, 0.48 }, bind = EspBind,    mode = "esp_mode",       toggle = "esp_enabled" },
+		{ id = "macro",  text = "Macro",   pos = { 0.88, 0.48 }, bind = FMBind,     mode = "fakemacro_mode", toggle = "fakemacro_enabled" },
+		{ id = "jl",     text = "Jlaunch", pos = { 0.68, 0.48 }, toggle = "jlaunch_enabled" },
+		{ id = "rapid",  text = "Rapid",   pos = { 0.68, 0.66 }, toggle = "trig_rapid" },
+	}
+	if not SILENT_BLOCKED then
+		table.insert(FEATURES, 3, { id = "silent", text = "Silent", pos = { 0.68, 0.30 }, bind = SilentBind, mode = "silent_mode", toggle = "silent_enabled" })
+	end
+	local MODE_NAMES = { Toggle = "Tap on/off", Hold = "Hold", Always = "Always on" }
+
+	local editing = false
+	local function pill(text, width, parent, props, fn)
+		local btn = new("TextButton", { Size = UDim2.fromOffset(width, 34), BackgroundColor3 = PANEL,
+			BorderSizePixel = 0, AutoButtonColor = false, Font = Library.Font, TextSize = 14, TextColor3 = WHITE,
+			Text = text, ZIndex = 220, Parent = parent })
+		for k, v in pairs(props) do btn[k] = v end
+		corner(btn, 8)
+		new("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = GOLD, Thickness = 1, Parent = btn })
+		connect(btn.Activated, fn)
+		return btn
+	end
+
+	local editBtn, doneBtn, sheet
+	local function setEditing(v)
+		editing = v
+		doneBtn.Visible = v
+		if not v then sheet.Visible = false end
+	end
+	local top = { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 2) }
+	editBtn = pill("Edit screen buttons", 180, Library.ScreenGui, top, function()
+		task.spawn(function() Library:Toggle() end)
+		setEditing(true)
+	end)
+	doneBtn = pill("Done  (drag = move, tap = change)", 290, Library.ScreenGui, top, function() setEditing(false) end)
+	doneBtn.Visible = false
+
+	-- per-button size and shape, saved next to the positions
+	local STYLE_FILE = "Aureus/button_style.json"
+	local styles = {}
+	pcall(function()
+		if isfile(STYLE_FILE) then styles = HttpService:JSONDecode(readfile(STYLE_FILE)) end
+	end)
+	local function saveStyles()
+		pcall(function() writefile(STYLE_FILE, HttpService:JSONEncode(styles)) end)
+	end
+	local function styleOf(id)
+		styles[id] = styles[id] or {}
+		return styles[id]
+	end
+	local function sizeOf(id)
+		return (styles[id] and styles[id].size) or (id == "menu" and 56) or (Options.mb_size and Options.mb_size.Value) or 60
+	end
+	local function shapeOf(id) return (styles[id] and styles[id].shape) or "Rounded" end
+	local MIN_SIZE, MAX_SIZE = 36, 120
+
+	sheet = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(290, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = OBSIDIAN,
+		BorderSizePixel = 0, Active = true, Visible = false, ZIndex = 219, Parent = Library.ScreenGui })
+	corner(sheet, 10)
+	new("UIStroke", { Color = GOLD, Thickness = 1, Parent = sheet })
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center, Parent = sheet })
+	new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 12), Parent = sheet })
+	local sheetScale = new("UIScale", { Parent = sheet })
+
+	local function text(parent, props)
+		local l = new("TextLabel", { BackgroundTransparency = 1, Font = Library.Font, TextSize = 14,
+			TextColor3 = WHITE, Text = "", ZIndex = 220, Parent = parent })
+		for k, v in pairs(props) do l[k] = v end
+		return l
+	end
+	local function paint(btn, on)
+		btn.BackgroundColor3 = on and GOLD or PANEL
+		btn.TextColor3 = on and OBSIDIAN or WHITE
+		local st = btn:FindFirstChildOfClass("UIStroke")
+		if st then st.Color = on and GOLD or BRONZE end
+	end
+	local function row(height, order)
+		return new("Frame", { Size = UDim2.fromOffset(266, height), BackgroundTransparency = 1, LayoutOrder = order,
+			ZIndex = 219, Parent = sheet })
+	end
+	local function heading(name, order)
+		text(row(16, order), { Size = UDim2.fromScale(1, 1), Text = name, TextSize = 12, TextColor3 = GOLD,
+			TextXAlignment = Enum.TextXAlignment.Left })
+	end
+
+	local header = row(34, 1)
+	local title = text(header, { Size = UDim2.new(1, -40, 1, 0), TextSize = 16, TextXAlignment = Enum.TextXAlignment.Left })
+	paint(pill("X", 30, header, { Position = UDim2.new(1, -30, 0, 3), Size = UDim2.fromOffset(30, 28) },
+		function() sheet.Visible = false end), false)
+	new("Frame", { Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = BRONZE,
+		BorderSizePixel = 0, ZIndex = 220, Parent = header })
+
+	local current
+	local modeButtons = {}
+	local modeHead = row(16, 2)
+	text(modeHead, { Size = UDim2.fromScale(1, 1), Text = "Mode", TextSize = 12, TextColor3 = GOLD,
+		TextXAlignment = Enum.TextXAlignment.Left })
+	local modeRow = row(34, 3)
+	for i, mode in ipairs(MODES) do
+		modeButtons[mode] = pill(MODE_NAMES[mode], 84, modeRow, { TextSize = 12,
+			Position = UDim2.fromOffset((i - 1) * 91, 0), Size = UDim2.fromOffset(84, 34) }, function()
+				if current and current.bind and Options[current.mode] then
+					current.bind.held, current.bind.latched = false, false
+					Options[current.mode]:SetValue(mode)
+				end
+				for m, btn in pairs(modeButtons) do paint(btn, m == mode) end
+			end)
+	end
+	heading("Size", 4)
+
+	-- size slider
+	local sizeRow = row(30, 5)
+	local sizeText = text(sizeRow, { Position = UDim2.new(1, -40, 0, 0), Size = UDim2.new(0, 40, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Right })
+	local bar = new("TextButton", { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -62, 1, 0), Text = "",
+		BackgroundTransparency = 1, ZIndex = 221, Parent = sizeRow })
+	local track = new("Frame", { Position = UDim2.new(0, 0, 0.5, -6), Size = UDim2.new(1, 0, 0, 12),
+		BackgroundColor3 = BRONZE, BorderSizePixel = 0, ZIndex = 222, Parent = bar })
+	corner(track, 4)
+	local fill = new("Frame", { BackgroundColor3 = GOLD, BorderSizePixel = 0, ZIndex = 223, Parent = track })
+	corner(fill, 4)
+	local knob = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(20, 20),
+		BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 224, Parent = track })
+	corner(knob, 10)
+	local function showSize()
+		if not current then return end
+		local v = sizeOf(current.id)
+		sizeText.Text = tostring(v)
+		local a = math.clamp((v - MIN_SIZE) / (MAX_SIZE - MIN_SIZE), 0, 1)
+		fill.Size = UDim2.fromScale(a, 1)
+		knob.Position = UDim2.fromScale(a, 0.5)
+	end
+	local sliding
+	local function slideTo(x)
+		local a = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		styleOf(current.id).size = math.floor(MIN_SIZE + (MAX_SIZE - MIN_SIZE) * a + 0.5)
+		showSize()
+	end
+	connect(bar.InputBegan, function(i)
+		if not current then return end
+		if i.UserInputType ~= Enum.UserInputType.Touch and i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+		sliding = i
+		slideTo(i.Position.X)
+	end)
+	connect(UIS.InputChanged, function(i)
+		if not sliding then return end
+		if i == sliding or (sliding.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseMovement) then
+			slideTo(i.Position.X)
+		end
+	end)
+	connect(UIS.InputEnded, function(i)
+		if sliding and (i == sliding or i.UserInputType == Enum.UserInputType.MouseButton1) then
+			sliding = nil
+			saveStyles()
+		end
+	end)
+
+	-- shape dropdown: a field with an arrow; it opens a boxed list with a preview of each shape
+	heading("Shape", 6)
+	local dropOpen = false
+	local choices = {}
+	local dropHead = pill("", 266, sheet, { LayoutOrder = 7, Size = UDim2.fromOffset(266, 40) }, function() end)
+	local arrow = new("ImageLabel", { BackgroundTransparency = 1, Image = "rbxassetid://7733717447", -- lucide chevron-down
+		ImageColor3 = GOLD, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -20, 0.5, 0),
+		Size = UDim2.fromOffset(18, 18), ZIndex = 221, Parent = dropHead })
+	local function preview(parent, shape)
+		local f = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0),
+			Size = UDim2.fromOffset(18, 18), BackgroundColor3 = GOLD, BorderSizePixel = 0, ZIndex = 222, Parent = parent })
+		return f, new("UICorner", { CornerRadius = shape == "Square" and UDim.new(0, 3) or UDim.new(0.5, 0), Parent = f })
+	end
+	local _, headCorner = preview(dropHead, "Rounded")
+	local list = new("Frame", { Size = UDim2.fromOffset(266, 84), BackgroundColor3 = PANEL, BorderSizePixel = 0,
+		LayoutOrder = 8, Visible = false, ZIndex = 220, Parent = sheet })
+	corner(list, 8)
+	new("UIStroke", { Color = BRONZE, Thickness = 1, Parent = list })
+	local function showShape()
+		if not current then return end
+		local now = shapeOf(current.id)
+		dropHead.Text = now
+		headCorner.CornerRadius = now == "Square" and UDim.new(0, 3) or UDim.new(0.5, 0)
+		arrow.Rotation = dropOpen and 180 or 0
+		list.Visible = dropOpen
+		for shape, c in pairs(choices) do
+			c.row.BackgroundTransparency = shape == now and 0 or 1
+			c.row.TextColor3 = shape == now and GOLD or WHITE
+			c.tick.Visible = shape == now
+		end
+		sheetScale.Scale = math.min(1, (cam.ViewportSize.Y - 20) / ((current.bind and 430 or 340) + (dropOpen and 90 or 0)))
+	end
+	connect(dropHead.Activated, function()
+		dropOpen = not dropOpen
+		showShape()
+	end)
+	for i, shape in ipairs({ "Rounded", "Square" }) do
+		local r = new("TextButton", { Position = UDim2.fromOffset(4, 4 + (i - 1) * 39), Size = UDim2.new(1, -8, 0, 37),
+			BackgroundColor3 = BRONZE, BorderSizePixel = 0, AutoButtonColor = false, Font = Library.Font, TextSize = 14,
+			Text = shape, TextColor3 = WHITE, ZIndex = 221, Parent = list })
+		corner(r, 6)
+		preview(r, shape)
+		local mark = new("ImageLabel", { BackgroundTransparency = 1, Image = "rbxassetid://7733715400", -- lucide check
+			ImageColor3 = GOLD, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -18, 0.5, 0),
+			Size = UDim2.fromOffset(16, 16), ZIndex = 222, Parent = r })
+		choices[shape] = { row = r, tick = mark }
+		connect(r.Activated, function()
+			if not current then return end
+			styleOf(current.id).shape = shape
+			saveStyles()
+			dropOpen = false
+			showShape()
+		end)
+	end
+
+	local removeBtn
+	local function showRemove()
+		if not current then return end
+		local t = Toggles["mb_" .. current.id]
+		removeBtn.Visible = t ~= nil -- the menu button can't be removed
+		if not t then return end
+		removeBtn.Text = t.Value and "Remove this button" or "Put button back"
+		removeBtn.TextColor3 = t.Value and Color3.fromRGB(235, 110, 100) or GOLD
+		removeBtn:FindFirstChildOfClass("UIStroke").Color = removeBtn.TextColor3
+	end
+	removeBtn = pill("", 266, sheet, { LayoutOrder = 11 }, function()
+		local t = current and Toggles["mb_" .. current.id]
+		if t then t:SetValue(not t.Value) end
+		showRemove()
+	end)
+
+	local function openSheet(f)
+		current, dropOpen = f, false
+		title.Text = f.text .. " button"
+		modeHead.Visible, modeRow.Visible = f.bind ~= nil, f.bind ~= nil
+		for mode, btn in pairs(modeButtons) do paint(btn, f.bind ~= nil and f.bind.mode == mode) end
+		showSize()
+		showShape()
+		showRemove()
+		-- shrink the panel on short screens so every row stays reachable
+		sheetScale.Scale = math.min(1, (cam.ViewportSize.Y - 20) / (f.bind and 420 or 320))
+		sheet.Visible = true
+	end
+
+	local section = SettingsTab:AddLeftGroupbox("Screen Buttons")
+	section:AddSlider("mb_size", { Text = "All button sizes", Default = 60, Min = 36, Max = 120, Rounding = 0,
+		Callback = function()
+			if not Library:Held() then return end -- a config load must not wipe per-button sizes
+			for id, st in pairs(styles) do if id ~= "menu" then st.size = nil end end
+			saveStyles()
+		end })
+	for _, f in ipairs(FEATURES) do
+		section:AddToggle("mb_" .. f.id, { Text = "Show " .. f.text, Default = true })
+	end
+	section:AddButton({ Text = "Edit screen buttons", Func = function()
+		task.spawn(function() Library:Toggle() end)
+		setEditing(true)
+	end })
+	section:AddButton({ Text = "Reset positions", Func = function()
+		positions = {}
+		savePositions()
+		for _, f in ipairs(FEATURES) do f.btn.Position = UDim2.fromScale(f.pos[1], f.pos[2]) end
+	end })
+
+	----------------------------------------------------------------
+	-- round screen buttons
+	----------------------------------------------------------------
+	local function floating(id, size, default, canDrag, onDown, onUp)
+		local p = positions[id] or default
+		local btn = new("TextButton", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(p[1], p[2]),
+			Size = UDim2.fromOffset(size, size), BackgroundColor3 = PANEL, BackgroundTransparency = 0.15,
+			AutoButtonColor = false, Font = Library.Font, TextSize = 12, TextColor3 = WHITE, Text = "",
+			TextWrapped = true, ZIndex = 200, Parent = Library.ScreenGui })
+		corner(btn, 999)
+		local ring = new("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = BRONZE, Thickness = 2, Parent = btn })
+		local active, from, start, dragged
+		connect(btn.InputBegan, function(i)
+			if active then return end
+			if i.UserInputType ~= Enum.UserInputType.Touch and i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+			active, from, start, dragged = i, i.Position, btn.Position, false
+			if onDown then onDown() end
+		end)
+		connect(UIS.InputChanged, function(i)
+			if not active or not canDrag() then return end
+			if i ~= active and not (active.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseMovement) then return end
+			local d = i.Position - from
+			if not dragged and Vector2.new(d.X, d.Y).Magnitude < 8 then return end
+			dragged = true
+			btn.Position = UDim2.new(start.X.Scale, start.X.Offset + d.X, start.Y.Scale, start.Y.Offset + d.Y)
+		end)
+		connect(UIS.InputEnded, function(i)
+			if not active then return end
+			if i ~= active and i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+			active = nil
+			if onUp then onUp(dragged) end
+			if dragged then
+				local vp = Library.ScreenGui.AbsoluteSize
+				local c = btn.AbsolutePosition + btn.AbsoluteSize / 2 - Library.ScreenGui.AbsolutePosition
+				positions[id] = { math.clamp(c.X / vp.X, 0.03, 0.97), math.clamp(c.Y / vp.Y, 0.05, 0.95) }
+				btn.Position = UDim2.fromScale(positions[id][1], positions[id][2])
+				savePositions()
+			end
+		end)
+		return btn, ring
+	end
+
+	-- menu button. The logo PNG has wide transparent padding and sits high, so draw it 3x and nudge it down
+	local menuBtn = floating("menu", 56, { 0.08, 0.25 }, function() return true end, nil, function(dragged)
+		if dragged then return end
+		if editing then openSheet({ id = "menu", text = "Menu" }) return end
+		task.spawn(function() Library:Toggle() end)
+	end)
+	menuBtn.Text, menuBtn.TextSize, menuBtn.TextColor3 = "A", 24, GOLD
+	local logo = new("ImageLabel", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.57), Size = UDim2.fromScale(3, 3), ScaleType = Enum.ScaleType.Fit,
+		ZIndex = 201, Parent = menuBtn })
+
+	-- Rapid: fires for as long as the button is held
+	local rapidHeld = false
+	local function rapidLoop()
+		task.spawn(function()
+			while alive and rapidHeld and not getgenv().AureusTyping() do
+				local char = LP.Character
+				local tool = char and char:FindFirstChildOfClass("Tool")
+				if tool and tool:FindFirstChild("Ammo") then tool:Activate() end
+				task.wait(math.max((Options.trig_rapiddelay and Options.trig_rapiddelay.Value or 10) / 1000, 0.01))
+			end
+		end)
+	end
+
+	for _, f in ipairs(FEATURES) do
+		f.btn, f.ring = floating(f.id, 60, f.pos, function() return editing end,
+			function()
+				if editing then return end
+				if f.id == "rapid" then rapidHeld = true; rapidLoop()
+				elseif f.bind and f.bind.mode == "Hold" then f.bind.held = true end
+			end,
+			function(dragged)
+				if f.id == "rapid" then rapidHeld = false end
+				if f.bind then f.bind.held = false end
+				if dragged then return end
+				if editing then openSheet(f)
+				elseif f.id == "jl" then doJlaunch()
+				elseif f.bind and f.bind.mode == "Toggle" then f.bind.latched = not f.bind.latched end
+			end)
+	end
+
+	local acc = 0
+	connect(RunService.Heartbeat, function(dt)
+		acc += dt
+		if acc < 0.05 then return end
+		acc = 0
+		if Window.Logo and Window.Logo.asset and logo.Image ~= Window.Logo.asset then
+			logo.Image = Window.Logo.asset
+			menuBtn.Text = ""
+		end
+		local open = menuOpen()
+		editBtn.Visible = open and not editing
+		local function style(btn, id)
+			local size = sizeOf(id)
+			btn.Size = UDim2.fromOffset(size, size)
+			local c = btn:FindFirstChildOfClass("UICorner")
+			if c then c.CornerRadius = shapeOf(id) == "Square" and UDim.new(0, 6) or UDim.new(0.5, 0) end
+		end
+		style(menuBtn, "menu")
+		for _, f in ipairs(FEATURES) do
+			local bind = f.bind
+			local featureOn = Toggles[f.toggle] and Toggles[f.toggle].Value
+			style(f.btn, f.id)
+			local kept = Toggles["mb_" .. f.id].Value
+			f.btn.Visible = not open and (editing or (kept and featureOn)) and true or false
+			local on = (bind ~= nil and bind:IsActive()) or (f.id == "rapid" and rapidHeld)
+			f.ring.Color = on and GOLD or BRONZE
+			f.btn.TextColor3 = on and GOLD or WHITE
+			local state = bind and (bind.mode == "Toggle" and (on and "ON" or "OFF") or bind.mode == "Hold" and "HOLD" or "AUTO")
+			f.btn.Text = state and (f.text .. "\n" .. state) or f.text
+			local removed = editing and not kept
+			f.btn.BackgroundTransparency = removed and 0.75 or 0.15
+			f.btn.TextTransparency = removed and 0.35 or 0
+			f.ring.Transparency = removed and 0.3 or 0
+			if removed then
+				f.ring.Color = Color3.fromRGB(235, 110, 100)
+				f.btn.TextColor3 = Color3.fromRGB(235, 110, 100)
+				f.btn.Text = f.text .. "\nREMOVED"
+			end
+		end
+	end)
+end)()
+
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 Library.UpdateDependencyBoxes = realUDB
 pcall(function() realUDB(Library) end)
@@ -6225,3 +6976,5 @@ _G.AureusCleanup = function()
 end
 
 notify("Aureus loaded")
+end
+getgenv().AureusRun()
