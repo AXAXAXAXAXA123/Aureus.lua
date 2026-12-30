@@ -1,6 +1,8 @@
+
 --analytics
 pcall(function() loadstring(game:HttpGet("https://scriptblox.com/ingest/clientv2.lua"))("proj_dbc82a5180e9", "1.0.0", false) end)
 
+print("[Aureus] compiled, starting...") -- if this line never shows, the executor failed to compile/parse the script itself
 getgenv().AureusRun = function()
 
 
@@ -19,7 +21,8 @@ local LP        = Players.LocalPlayer
 local mouse     = LP:GetMouse()
 local PlayerGui = LP:WaitForChild("PlayerGui")
 
-
+-- Da Hood (PlaceId 2788229376): silent aim is blocked here (ban risk): its UI is removed, its
+-- engine never runs, and the Silent Aim box explains why.
 local SILENT_BLOCKED = game.PlaceId == 2788229376 or game.GameId == 2788229376
 
 local alive = true
@@ -30,7 +33,9 @@ local function connect(sig, fn)
 	return c
 end
 
-
+----------------------------------------------------------------
+-- LOAD LINORIALIB
+----------------------------------------------------------------
 local repo = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/"
 -- Cached on disk after the first run (Aureus/lib_*.lua): loading reads local files instead of
 -- three sequential downloads. First run downloads all three at the same time. Delete the
@@ -689,6 +694,8 @@ end)()
 		esp_enabled       = { key = "esp_key",       drops = { "esp_mode" } },
 		esp_boxes         = { title = "Box",         drops = { "esp_box_type" } },
 		esp_tracer        = { title = "Tracer",      drops = { "esp_tracer_origin", "esp_tracer_target" } },
+		esp_names         = { title = "Name",        drops = { "esp_name_field" } },
+		esp_healthbar     = { title = "Healthbar",   toggles = { "esp_hp_percent" } },
 	}
 
 	----------------------------------------------------------------
@@ -718,10 +725,11 @@ end)()
 		return
 	end
 
-	local keyOf, dropOf, DROPTEXT = {}, {}, {}
+	local keyOf, dropOf, toggleOf, DROPTEXT = {}, {}, {}, {}
 	for _, g in pairs(GEAR) do
 		if g.key then keyOf[g.key] = true end
 		for _, d in ipairs(g.drops or {}) do dropOf[d] = true end
+		for _, id in ipairs(g.toggles or {}) do toggleOf[id] = true end
 	end
 
 	local function snapshot(c)
@@ -747,6 +755,17 @@ end)()
 		pcall(function() self:Resize() end)
 		return d
 	end
+	local oToggle = GF.AddToggle
+	GF.AddToggle = function(self, Idx, Info)
+		if not toggleOf[Idx] then return oToggle(self, Idx, Info) end
+		local c = self.Container
+		local before = snapshot(c)
+		local obj = oToggle(self, Idx, Info)
+		hideNew(c, before)
+		pcall(function() self:Resize() end)
+		return obj
+	end
+
 	local oKey = AF.AddKeyPicker
 	AF.AddKeyPicker = function(self, Idx, Info)
 		if not keyOf[Idx] then return oKey(self, Idx, Info) end
@@ -897,6 +916,58 @@ end)()
 			end)
 		end
 
+		-- boolean settings: use a full-width Linoria-style filled button for Healthbar percentage.
+		for _, id in ipairs(g.toggles or {}) do
+			local o = Options[id]
+			if id == "esp_hp_percent" then
+				local row = Library:Create("Frame", { BackgroundTransparency = 1,
+					Size = UDim2.new(1, 0, 0, 49), LayoutOrder = nxt(), ZIndex = 62, Parent = inner })
+				Library:CreateLabel({ Size = UDim2.new(1, 0, 0, 16), Text = "Show Percentage",
+					TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 63, Parent = row })
+				local btn = Library:Create("TextButton", { Position = UDim2.fromOffset(0, 19),
+					Size = UDim2.new(1, 0, 0, 29), BackgroundColor3 = Library.MainColor,
+					BorderColor3 = Library.OutlineColor, AutoButtonColor = false, Font = Library.Font,
+					TextSize = 13, TextColor3 = Library.FontColor, Text = "OFF", ZIndex = 63, Parent = row })
+				local function readValue()
+					if o then return o.Value == true end
+					return getgenv().AureusHPPercent ~= false
+				end
+				local function refreshToggle()
+					local on = readValue()
+					btn.Text = on and "ON" or "OFF"
+					btn.BackgroundColor3 = on and Library.AccentColor or Library.MainColor
+					btn.BorderColor3 = on and Library.AccentColor or Library.OutlineColor
+					btn.TextColor3 = Library.FontColor
+				end
+				btn.MouseEnter:Connect(function()
+					if not readValue() then btn.BorderColor3 = Library.AccentColor end
+				end)
+				btn.MouseLeave:Connect(refreshToggle)
+				btn.Activated:Connect(function()
+					local nextValue = not readValue()
+					if o then pcall(function() o:SetValue(nextValue) end) end
+					getgenv().AureusHPPercent = nextValue
+					refreshToggle()
+					Library:AttemptSave()
+				end)
+				refreshToggle()
+			else
+				local _, btn = makeRow(id)
+				local function readValue() return o and o.Value == true or false end
+				local function refreshToggle()
+					local on = readValue()
+					btn.Text = on and "ON" or "OFF"
+					btn.TextColor3 = Library.FontColor
+				end
+				btn.Activated:Connect(function()
+					if o then pcall(function() o:SetValue(not readValue()) end) end
+					refreshToggle()
+					Library:AttemptSave()
+				end)
+				refreshToggle()
+			end
+		end
+
 		-- dropdowns
 		for _, id in ipairs(g.drops or {}) do
 			local o = Options[id]
@@ -964,18 +1035,34 @@ end)()
 
 		popup = outer
 		Library.OpenedFrames[outer] = true
-		local ap = icon.AbsolutePosition
-		local scr = Library.ScreenGui.AbsoluteSize
-		local px = math.clamp(ap.X + 14, POP_W + 4, math.max(scr.X - 4, POP_W + 4))
-		outer.Position = UDim2.fromOffset(px, ap.Y + 18)
+		local upward, contentH = false, 0
+		local function reposition()
+			if popup ~= outer then return end
+			local ap2 = icon.AbsolutePosition
+			local scr2 = Library.ScreenGui.AbsoluteSize
+			local px2 = math.clamp(ap2.X + 14, POP_W + 4, math.max(scr2.X - 4, POP_W + 4))
+			if upward then
+				outer.Position = UDim2.fromOffset(px2, math.max(ap2.Y - 2, contentH + 4))
+			else
+				outer.Position = UDim2.fromOffset(px2, ap2.Y + 18)
+			end
+		end
+		reposition()
 		task.defer(function()
 			if popup ~= outer then return end
+			local ap = icon.AbsolutePosition
+			local scr = Library.ScreenGui.AbsoluteSize
 			local h = layout.AbsoluteContentSize.Y + 25
 			if ap.Y + 18 + h > scr.Y - 4 then -- no room below: open upward
 				outer.AnchorPoint = Vector2.new(1, 1)
-				outer.Position = UDim2.fromOffset(px, math.max(ap.Y - 2, h + 4))
+				upward, contentH = true, h
+				reposition()
 			end
 		end)
+		-- the gear can be inside a ScrollingFrame; follow it live instead of staying fixed on
+		-- screen once the column scrolls
+		local posConn = icon:GetPropertyChangedSignal("AbsolutePosition"):Connect(reposition)
+		table.insert(popCleanup, function() posConn:Disconnect() end)
 		popConn = UIS.InputBegan:Connect(function(i)
 			if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
 			local function inside(o, pad)
@@ -1667,6 +1754,7 @@ local Trig = {
 	dynrange = false, maxrange = 1000, shotrange = 150, smgrange = 1000,
 	delay = 0, dyn = false, dmin = 10, dmax = 30,
 	rapid = false, rapiddelay = 10,
+	switchDelay = 150,
 }
 local Aim = {
 	method = "Camera", part = "HumanoidRootPart", aimmode = "Legit",
@@ -1778,6 +1866,8 @@ build("Legitbot", function()
 	heading(trigSec, "Click Delay")
 	trigSec:AddSlider("trig_delay", { Text = "Delay", Default = 0, Min = 0, Max = 300, Rounding = 0, Suffix = "ms",
 		Callback = function(v) Trig.delay = v end })
+	trigSec:AddSlider("trig_switchdelay", { Text = "Switch Delay", Default = 150, Min = 0, Max = 1000, Rounding = 0, Suffix = "ms",
+		Tooltip = "Waits this long after switching weapons before firing again", Callback = function(v) Trig.switchDelay = v end })
 	trigSec:AddToggle("trig_dyn", { Text = "Dynamic Delay", Default = false,
 		Callback = function(v) Trig.dyn = v end })
 	dependsOn(trigSec, { "trig_dyn" }, function(box)
@@ -2125,9 +2215,14 @@ local function clickDelay()
 	return Trig.delay / 1000
 end
 local trigFiring, trigLast, lastTgt, deadSeen = false, 0, nil, nil
+Trig.lastTool, Trig.switchedAt = nil, 0
 connect(RunService.Heartbeat, function()
 	if not TrigBind:IsActive() then trigFiring, lastTgt, deadSeen = false, nil, nil return end
-	if not holdingGun() then trigFiring, lastTgt, deadSeen = false, nil, nil return end -- nothing to shoot with: no raycasts
+	if not holdingGun() then trigFiring, lastTgt, deadSeen, Trig.lastTool = false, nil, nil, nil return end -- nothing to shoot with: no raycasts
+	do
+		local tool = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
+		if tool ~= Trig.lastTool then Trig.lastTool, Trig.switchedAt = tool, os.clock() end
+	end
 	if trigFiring and os.clock() - trigLast > 1 then trigFiring = false end
 
 	local tgt = getTriggerTarget() or getSyncedSilentTarget()
@@ -2143,7 +2238,8 @@ connect(RunService.Heartbeat, function()
 		end
 	end
 
-	if tgt and not trigFiring and (os.clock() - trigLast) > clickDelay() then
+	if tgt and not trigFiring and (os.clock() - trigLast) > clickDelay()
+		and (os.clock() - Trig.switchedAt) > (Trig.switchDelay / 1000) then
 		trigFiring, trigLast = true, os.clock()
 		local tool = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
 		if tool then
@@ -2342,13 +2438,14 @@ end __iife()
 -- PLAYER TAB: FAKE MACRO
 ----------------------------------------------------------------
 -- Legit-movement speed macro: hold the bind key (Toggle/Hold/Always like everything else) and hold
--- S. It only works while you're in first person or shift lock, and it no longer touches your
--- camera. While it runs it dashes you forward along your camera's flat look direction (frozen in
--- the air), keeps your character turned the way you're actually travelling, and keeps you at your
--- normal standing height so you can't sink into the ground. Weapon Check blocks it the instant
--- you're holding one of the guns Triggerbot recognizes (trigWeaponClass / GunKind).
+-- S. It only works while you're in first person or shift lock. It dashes you forward along your
+-- camera's flat look direction, frozen in place once you leave the ground so you can't steer the
+-- actual travel path mid-air -- but it never touches your facing or your camera, in the air or on
+-- the ground: where you're looking is entirely your mouse's business, same as normal play. It also
+-- keeps you at your normal standing height so you can't sink into the ground. Weapon Check blocks
+-- it the instant you're holding one of the guns Triggerbot recognizes (trigWeaponClass / GunKind).
 local FM = { speed = 350, weaponCheck = true, needItem = false,
-	on = false, char = nil, ws = nil, ar = nil, dir = nil, stand = nil }
+	on = false, char = nil, ws = nil, dir = nil, stand = nil }
 local FMBind = newBinding("X", "Hold", "fakemacro_key")
 
 local function heldWeaponIsTrigger()
@@ -2378,30 +2475,20 @@ end
 local function fmOn(hum, char)
 	if FM.on then return end
 	FM.on, FM.char = true, char
-	FM.ws, FM.ar, FM.stand = hum.WalkSpeed, hum.AutoRotate, nil
+	FM.ws, FM.stand = hum.WalkSpeed, nil
 end
 local function fmOff()
 	if not FM.on then return end
 	local hum = FM.char and FM.char:FindFirstChildOfClass("Humanoid")
-	if hum then
-		pcall(function()
-			if FM.ws then hum.WalkSpeed = FM.ws end
-			if FM.ar ~= nil then hum.AutoRotate = FM.ar end
-		end)
-	end
-	FM.on, FM.char, FM.ws, FM.ar, FM.dir, FM.stand = false, nil, nil, nil, nil, nil
+	if hum and FM.ws then pcall(function() hum.WalkSpeed = FM.ws end) end
+	FM.on, FM.char, FM.ws, FM.dir, FM.stand = false, nil, nil, nil, nil
 end
 
 -- Runs every frame while the macro is engaged (see the bind below).
 local function fmDrive(hum, root)
 	if hum.WalkSpeed ~= FM.speed then hum.WalkSpeed = FM.speed end
-	if hum.AutoRotate then hum.AutoRotate = false end
 	if FM.dir then
-		hum:Move(FM.dir, false)
-		if root.CFrame.LookVector:Dot(FM.dir) < 0.9995 then
-			local p = root.Position
-			root.CFrame = CFrame.lookAt(p, p + FM.dir) -- always faces the way you're going
-		end
+		hum:Move(FM.dir, false) -- drives the travel direction only; never touches facing or the camera
 	end
 	-- Stay at standing height: the height above the floor is measured once while grounded, and if you
 	-- ever drop below it (the slow sinking) you're lifted straight back up.
@@ -2509,65 +2596,102 @@ end)
 ----------------------------------------------------------------
 -- PLAYER TAB: NO JUMP DELAY
 ----------------------------------------------------------------
--- Forces your jump height to the slider value (55 studs by default) and re-asserts
--- Humanoid.Jump = true every single Heartbeat for as long as Space is held -- any script-side
--- cooldown gating repeated jump inputs only ever sees "still wants to jump, still wants to jump",
--- so it never gets the gap it needs to block the next one.
-local NJD = { enabled = false, height = 50 }
-local njdOrig = setmetatable({}, { __mode = "k" })
-local function effectiveJumpHeight(hum)
-	-- Under UseJumpPower, JumpHeight can be a stale, unrelated number -- the real effective
-	-- height in that mode comes from JumpPower via the standard projectile-height formula.
-	if hum.UseJumpPower then
-		local g = workspace.Gravity
-		if g and g > 0 then return (hum.JumpPower ^ 2) / (2 * g) end
-	end
-	return hum.JumpHeight
+-- Keep NJD state and helpers inside one table so this large loader does not
+-- consume additional top-level Lua registers.
+local NJD = {
+    enabled = false,
+    height = 50,
+    orig = setmetatable({}, { __mode = "k" }),
+    stateConn = nil,
+    current = nil,
+}
+
+function NJD.apply(hum)
+    if not NJD.orig[hum] then
+        NJD.orig[hum] = {
+            usedPower = hum.UseJumpPower,
+            rawHeight = hum.JumpHeight,
+            rawPower = hum.JumpPower,
+        }
+    end
+    if not hum.UseJumpPower then hum.UseJumpPower = true end
+    if hum.JumpPower ~= NJD.height then hum.JumpPower = NJD.height end
 end
-local function njdApply(hum)
-	if not njdOrig[hum] then njdOrig[hum] = { height = effectiveJumpHeight(hum), usedPower = hum.UseJumpPower } end
-	-- NJD.height is 50-60 on the slider, where 50 = no change (your real default) and 60 = +10
-	-- studs over it. The slider value was being used as the literal absolute height before, which
-	-- is why 50 still jumped way higher than everyone else -- this game's real default clearly
-	-- isn't 50 studs, whatever it actually is.
-	local target = njdOrig[hum].height + (NJD.height - 50)
-	if hum.UseJumpPower or hum.JumpHeight ~= target then
-		hum.JumpHeight = target
-		-- the client's own jump-impulse math only re-reads this on a UseJumpPower *change*, not
-		-- on JumpHeight changing by itself -- so without flipping it, a slider move mid-game only
-		-- ever took effect on your next character (fresh Humanoid, fresh read), i.e. after dying.
-		hum.UseJumpPower = true
-		hum.UseJumpPower = false
-	end
+
+function NJD.restore(hum)
+    local original = NJD.orig[hum]
+    if not original then return end
+    NJD.orig[hum] = nil
+    if not hum.Parent then return end
+    hum.JumpHeight = original.rawHeight
+    hum.JumpPower = original.rawPower
+    hum.UseJumpPower = original.usedPower
 end
-local function njdRestore(hum)
-	local o = njdOrig[hum]
-	if o then
-		if o.usedPower then
-			hum.JumpHeight = o.height -- keep whatever height corresponds to its original power, then switch back
-			hum.UseJumpPower = true
-		else
-			hum.JumpHeight = o.height
-		end
-	end
-	njdOrig[hum] = nil
+
+function NJD.stopTracking()
+    if NJD.stateConn then
+        NJD.stateConn:Disconnect()
+        NJD.stateConn = nil
+    end
+    if NJD.current then
+        NJD.restore(NJD.current)
+        NJD.current = nil
+    end
 end
+
+function NJD.startTracking(hum)
+    if NJD.current == hum then
+        NJD.apply(hum)
+        return
+    end
+    NJD.stopTracking()
+    if not hum or hum.Health <= 0 then return end
+    NJD.current = hum
+    NJD.apply(hum)
+
+    -- Only queue a new jump after the Humanoid has genuinely landed.
+    -- Never force the Jumping state continuously, which can cause floating.
+    NJD.stateConn = hum.StateChanged:Connect(function(_, newState)
+        if not NJD.enabled or NJD.current ~= hum then return end
+        if newState == Enum.HumanoidStateType.Landed
+            and UIS:GetFocusedTextBox() == nil
+            and UIS:IsKeyDown(Enum.KeyCode.Space) then
+            task.defer(function()
+                if NJD.enabled and NJD.current == hum and hum.Parent
+                    and hum.Health > 0 and hum.FloorMaterial ~= Enum.Material.Air
+                    and UIS:GetFocusedTextBox() == nil
+                    and UIS:IsKeyDown(Enum.KeyCode.Space) then
+                    hum.Jump = true
+                end
+            end)
+        end
+    end)
+end
+
+connect(UIS.JumpRequest, function()
+    if not NJD.enabled or UIS:GetFocusedTextBox() ~= nil then return end
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return end
+    NJD.startTracking(hum)
+    hum.Jump = true
+end)
+
 connect(RunService.Heartbeat, function()
-	local char = LP.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not hum then return end
-	if NJD.enabled then
-		if NJD.height > 50 then
-			njdApply(hum)
-		elseif njdOrig[hum] then
-			njdRestore(hum) -- slider's back at 50: stop overriding height at all, truly default again
-		end
-		if UIS:GetFocusedTextBox() == nil and UIS:IsKeyDown(Enum.KeyCode.Space) then
-			hum.Jump = true
-		end
-	elseif njdOrig[hum] then
-		njdRestore(hum)
-	end
+    if not NJD.enabled then
+        if NJD.current then NJD.stopTracking() end
+        return
+    end
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then
+        if NJD.current then NJD.stopTracking() end
+        return
+    end
+    NJD.startTracking(hum)
+    if hum.UseJumpPower ~= true or hum.JumpPower ~= NJD.height then
+        NJD.apply(hum)
+    end
 end)
 
 build("Player", function()
@@ -2693,19 +2817,29 @@ local function gauss(mean, sd)
 	local u = math.max(math.random(), 1e-6)
 	return mean + math.sqrt(-2 * math.log(u)) * math.cos(2 * math.pi * math.random()) * sd
 end
-local function pullFraction(sharp, farness, dt)
-	if sharp >= 1 then return 1 end
-	if sharp <= 0 then return 0 end
-	local ok, eased = pcall(TweenService.GetValue, TweenService, math.clamp(farness, 0, 1),
-		EASE_STYLES[Aim.ease] or Enum.EasingStyle.Linear, EASE_DIRS[Aim.easedir] or Enum.EasingDirection.Out)
-	eased = ok and math.clamp(eased, 0, 1) or math.clamp(farness, 0, 1)
-	local k = (1 - math.exp(-sharp * 55 * dt)) * (0.02 + eased * 0.98)
-	return k + (1 - k) * math.clamp((sharp - 0.75) / 0.25, 0, 1)
-end
 local function easedProgress(t)
 	local ok, eased = pcall(TweenService.GetValue, TweenService, math.clamp(t, 0, 1),
 		EASE_STYLES[Aim.ease] or Enum.EasingStyle.Linear, EASE_DIRS[Aim.easedir] or Enum.EasingDirection.Out)
 	return (ok and math.clamp(eased, 0, 1)) or t
+end
+
+-- Legit and Blatant each get their own strength range for the same 0-100 smoothness slider,
+-- and the ranges don't overlap: Legit's hardest setting (smoothness 0) still pulls gentler than
+-- Blatant's softest (smoothness 100), and Blatant's softest is still clearly stronger than that.
+-- The numbers are "how much of the remaining distance to close per frame, at 60fps" -- converted
+-- below into a rate so it still behaves the same at any framerate.
+local function aimK(dt, farness, blatant)
+	local f = 1 - math.clamp(Aim.smooth, 0, 100) / 100 -- 0 at smoothness=100, 1 at smoothness=0
+	local k60
+	if blatant then
+		k60 = 0.55 + (1.0 - 0.55) * f   -- smoothness 100 .. 0
+	else
+		local eased = easedProgress(math.clamp(farness or 0, 0, 1))
+		k60 = (0.035 + (0.42 - 0.035) * f) * (0.5 + 0.5 * eased)  -- smoothness 100 .. 0
+	end
+	if k60 >= 0.999 then return 1 end
+	local rate = -math.log(1 - k60) * 60
+	return 1 - math.exp(-rate * dt)
 end
 
 local ad = { tgt = nil, since = 0, delay = 0, lastLook = nil, vel = 0 }
@@ -2716,12 +2850,12 @@ local function baseLook(cf, aimPos, dt, target)
 	local to = aimPos - pos
 	if to.Magnitude < 0.05 then return nil end
 	local want = to.Unit
-	if Aim.aimmode == "Blatant" then return want end
+	if Aim.aimmode == "Blatant" then return look:Lerp(want, aimK(dt, 0, true)) end
 	local angle = math.acos(math.clamp(look:Dot(want), -1, 1))
 	local sharp = math.clamp(1 - Aim.smooth / 100, 0.01, 1)
 
 	if not Aim.adapt then
-		local k = pullFraction(sharp, angle / FULL_ARC, dt)
+		local k = aimK(dt, angle / FULL_ARC, false)
 		if k <= 0 then return nil end
 		if k >= 1 then return want end
 		return look:Lerp(want, k)
@@ -2876,10 +3010,7 @@ local function mouseAssist(cam, cf, aimPos, dt, target)
 		local dx, dy = tp.X - cur.X, tp.Y - cur.Y
 		local dist = math.sqrt(dx * dx + dy * dy)
 		if dist < 1 then return end
-		local k = 0.6 -- Blatant: near instant without overshooting on high sensitivity
-		if Aim.aimmode ~= "Blatant" then
-			k = math.min(pullFraction(math.clamp(1 - Aim.smooth / 100, 0.01, 1), math.clamp(dist / 400, 0, 1), dt), 0.6)
-		end
+		local k = aimK(dt, math.clamp(dist / 400, 0, 1), Aim.aimmode == "Blatant")
 		local mx, my = dx * k, dy * k
 		if vdActive and Aim.aimmode ~= "Blatant" then mx, my = mx * vdGainH, my * vdGain end
 		Aim.send(mx, my, cur, inset)
@@ -2887,12 +3018,13 @@ local function mouseAssist(cam, cf, aimPos, dt, target)
 	end
 	local destX, destY, k
 	if Aim.aimmode == "Blatant" then
+		local bk = aimK(dt, 0, true)
 		local tp = cam:WorldToScreenPoint(aimPos)
 		if tp.Z <= 0 then
 			local e = screenEdgeFor(cam, cf, aimPos)
-			destX, destY, k = e.X, e.Y, 1
+			destX, destY, k = e.X, e.Y, bk
 		else
-			destX, destY, k = tp.X, tp.Y, 1
+			destX, destY, k = tp.X, tp.Y, bk
 		end
 	elseif Aim.adapt then
 		local look = nextLook(cf, aimPos, dt, target)
@@ -2919,7 +3051,7 @@ local function mouseAssist(cam, cf, aimPos, dt, target)
 			destX, destY, k = tx, ty, 0.08 -- gentle nudge toward them while they're out of view
 		else
 			if dist < 2 then return end
-			k = pullFraction(math.clamp(1 - Aim.smooth / 100, 0.01, 1), math.clamp(dist / 400, 0, 1), dt)
+			k = aimK(dt, math.clamp(dist / 400, 0, 1), false)
 			if k <= 0 then return end
 			destX, destY = tx, ty
 		end
@@ -3531,11 +3663,12 @@ end)
 -- ====================  VISUALS TAB (ESP)  ======================
 ----------------------------------------------------------------
 local ESP = {
-	enabled = false, box = false, boxType = "Corner", name = false, dist = false, weapon = false, health = false,
+	enabled = false, box = false, boxType = "Corner", name = false, dist = false, weapon = false, health = false, hpPercent = true,
 	boxColor = GOLD, nameColor = WHITE, distColor = WHITE,
 	weaponColor = WHITE,
 	healthHigh = Color3.fromRGB(70, 255, 110), healthLow = Color3.fromRGB(255, 60, 60),
 	tracer = false, tracerColor = GOLD, tracerOrigin = "Bottom", tracerTarget = "Feet", tracerThick = 1,
+	nameField = "Display",
 }
 
 build("Visuals", function()
@@ -3548,6 +3681,8 @@ build("Visuals", function()
 	section:AddToggle("esp_names", { Text = "Names", Default = false, Callback = function(v) ESP.name = v end })
 		:AddColorPicker("esp_name_color", { Default = WHITE, Title = "Name Color",
 			Callback = function(c) ESP.nameColor = c end })
+	section:AddDropdown("esp_name_field", { Text = "Name Type", Values = { "Display", "Username" }, Default = 1,
+		Callback = function(v) ESP.nameField = v end })
 	section:AddToggle("esp_boxes", { Text = "Boxes", Default = false, Callback = function(v) ESP.box = v end })
 		:AddColorPicker("esp_box_color", { Default = GOLD, Title = "Box Color",
 			Callback = function(c) ESP.boxColor = c end })
@@ -3555,6 +3690,9 @@ build("Visuals", function()
 		Callback = function(v) ESP.boxType = v end })
 	local hpToggle = section:AddToggle("esp_healthbar", { Text = "Healthbar", Default = false,
 		Callback = function(v) ESP.health = v end })
+	getgenv().AureusHPPercent = getgenv().AureusHPPercent ~= false
+	section:AddToggle("esp_hp_percent", { Text = "Show Percentage", Default = true,
+		Callback = function(v) ESP.hpPercent = v; getgenv().AureusHPPercent = v end })
 	hpToggle:AddColorPicker("esp_hp_high", { Default = Color3.fromRGB(70, 255, 110), Title = "High HP Color",
 		Callback = function(c) ESP.healthHigh = c end })
 	hpToggle:AddColorPicker("esp_hp_low", { Default = Color3.fromRGB(255, 60, 60), Title = "Low HP Color",
@@ -4214,7 +4352,7 @@ end)()
 		-- label list (same structure the real ESP builds)
 		local list, n = ESP.list, 0
 		local realDist = (rootPos - camPos).Magnitude
-		local texts = { name = LP.DisplayName, dist = "[" .. math.floor(realDist) .. "m]", weapon = "Revolver" }
+		local texts = { name = (ESP.nameField == "Username" and LP.Name or LP.DisplayName), dist = "[" .. math.floor(realDist) .. "m]", weapon = "Revolver" }
 		for _, key in ipairs(KEYS) do
 			if ESP[key] then
 				n += 1
@@ -4405,6 +4543,7 @@ local function espGet(p)
 			box    = mkDraw("Square", { Thickness = 1, Filled = false, Color = WHITE, Visible = false, ZIndex = 2 }),
 			hpBack = mkDraw("Square", { Thickness = 1, Filled = true, Color = ESP_BLACK, Visible = false, ZIndex = 1 }),
 			hpFill = mkDraw("Square", { Thickness = 1, Filled = true, Color = WHITE, Visible = false, ZIndex = 2 }),
+			hpText = mkDraw("Text", { Size = 11, Center = true, Outline = true, Font = 2, Color = WHITE, Visible = false, ZIndex = 3 }),
 			lineOut = mkDraw("Line", { Thickness = 3, Color = ESP_BLACK, Visible = false, ZIndex = 1 }),
 			line    = mkDraw("Line", { Thickness = 1, Color = WHITE, Visible = false, ZIndex = 2 }),
 			dotOut  = mkDraw("Circle", { Thickness = 1, NumSides = 16, Radius = 4, Filled = true, Color = ESP_BLACK, Visible = false, ZIndex = 1 }),
@@ -4449,12 +4588,31 @@ local function edgePointScreen(cam, worldPos, vs)
 	local sy = dir.Y ~= 0 and half.Y / math.abs(dir.Y) or math.huge
 	return Vector2.new(vs.X / 2, vs.Y / 2) + dir * math.min(sx, sy)
 end
+-- This game stores its authoritative health on the character as attributes.
+-- Keep the original Humanoid-based source everywhere else; only switch sources
+-- for place 9825515356. If the custom attributes are not ready, fall back safely.
+local CUSTOM_HEALTH_PLACE_ID = 9825515356
+local function espReadHealth(char, hum)
+	if game.PlaceId == CUSTOM_HEALTH_PLACE_ID and char then
+		local health = char:GetAttribute("Health")
+		local maxHealth = char:GetAttribute("MaxHealth")
+		if type(health) == "number" and type(maxHealth) == "number" and maxHealth > 0 then
+			return health, maxHealth
+		end
+	end
+	if hum then
+		return hum.Health, hum.MaxHealth
+	end
+	return nil, nil
+end
+
 local function espUpdate(p, cam, vs)
 	if not hasDrawing then return end
 	local char = p.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	local hum  = char and char:FindFirstChildWhichIsA("Humanoid")
-	if not (root and hum and hum.Health > 0) then espHide(p) return end
+	local currentHealth, maximumHealth = espReadHealth(char, hum)
+	if not (root and hum and type(currentHealth) == "number" and currentHealth > 0) then espHide(p) return end
 	if not plAllowed(p, "esp") then espHide(p) return end
 
 	local e = espGet(p)
@@ -4514,7 +4672,7 @@ local function espUpdate(p, cam, vs)
 	local it
 	if ESP.name then
 		n += 1; it = items.name
-		it.obj, it.text, it.col = e.nameT, p.DisplayName, ESP.nameColor
+		it.obj, it.text, it.col = e.nameT, (ESP.nameField == "Username" and p.Name or p.DisplayName), ESP.nameColor
 		list[n] = it; sN = true
 	end
 	if ESP.dist then
@@ -4545,7 +4703,7 @@ local function espUpdate(p, cam, vs)
 
 	if ESP.health and Lr.hasHp then
 		local r = Lr.hp
-		local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+		local frac = math.clamp(currentHealth / math.max(maximumHealth or 1, 1), 0, 1)
 		S(e.hpBack, "Position", Vector2.new(r.x, r.y)); S(e.hpBack, "Size", Vector2.new(r.w, r.h))
 		if r.vertical then
 			local barH = math.max(math.floor((r.h - 2) * frac), 1)
@@ -4557,9 +4715,17 @@ local function espUpdate(p, cam, vs)
 			S(e.hpFill, "Size", Vector2.new(barW, r.h - 2))
 		end
 		S(e.hpFill, "Color", ESP.healthLow:Lerp(ESP.healthHigh, frac))
-		S(e.hpBack, "Visible", true); S(e.hpFill, "Visible", true)
+		-- a number next to the bar, since a thin bar's fill can be hard to see change at a glance,
+		-- especially small/far away -- the percentage makes it unambiguous either way
+		S(e.hpText, "Text", tostring(math.floor(frac * 100 + 0.5)) .. "%")
+		if r.vertical then
+			S(e.hpText, "Position", Vector2.new(r.x + r.w + 3, r.y + r.h / 2 - 6))
+		else
+			S(e.hpText, "Position", Vector2.new(r.x + r.w / 2, r.y - 14))
+		end
+		S(e.hpBack, "Visible", true); S(e.hpFill, "Visible", true); S(e.hpText, "Visible", getgenv().AureusHPPercent ~= false)
 	else
-		S(e.hpBack, "Visible", false); S(e.hpFill, "Visible", false)
+		S(e.hpBack, "Visible", false); S(e.hpFill, "Visible", false); S(e.hpText, "Visible", false)
 	end
 
 	for i = 1, n do
@@ -6172,6 +6338,106 @@ build("Settings (configs)", function()
 	SaveManager:BuildConfigSection(SettingsTab)
 end)
 
+----------------------------------------------------------------
+-- SHARE CODE: one text code that carries every Toggle/slider/dropdown/color, so a friend can
+-- paste it and get your settings without needing your actual config file. Keybinds aren't
+-- included -- LinoriaLib's own KeyPicker value shape isn't something this script controls, so
+-- guessing at it risks corrupting someone's binds, and binds are usually personal anyway.
+build("Settings (share config)", function()
+	local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	local function b64encode(data)
+		local out = {}
+		for i = 1, #data, 3 do
+			local a, b, c = data:byte(i, i + 2)
+			b, c = b or 0, c or 0
+			local n = a * 65536 + b * 256 + c
+			local chunk = {
+				B64:sub(math.floor(n / 262144) % 64 + 1, math.floor(n / 262144) % 64 + 1),
+				B64:sub(math.floor(n / 4096) % 64 + 1, math.floor(n / 4096) % 64 + 1),
+				i + 1 <= #data and B64:sub(math.floor(n / 64) % 64 + 1, math.floor(n / 64) % 64 + 1) or "=",
+				i + 2 <= #data and B64:sub(n % 64 + 1, n % 64 + 1) or "=",
+			}
+			out[#out + 1] = table.concat(chunk)
+		end
+		return table.concat(out)
+	end
+	local B64_REV = {}
+	for i = 1, 64 do B64_REV[B64:sub(i, i)] = i - 1 end
+	local function b64decode(str)
+		str = str:gsub("[^%w%+/=]", "")
+		local out = {}
+		for i = 1, #str, 4 do
+			local c1, c2, c3, c4 = str:sub(i, i), str:sub(i + 1, i + 1), str:sub(i + 2, i + 2), str:sub(i + 3, i + 3)
+			local n1, n2 = B64_REV[c1], B64_REV[c2]
+			if not n1 or not n2 then break end
+			local n3, n4 = B64_REV[c3], B64_REV[c4]
+			local n = n1 * 262144 + n2 * 4096 + (n3 or 0) * 64 + (n4 or 0)
+			out[#out + 1] = string.char(math.floor(n / 65536) % 256)
+			if n3 then out[#out + 1] = string.char(math.floor(n / 256) % 256) end
+			if n4 then out[#out + 1] = string.char(n % 256) end
+		end
+		return table.concat(out)
+	end
+
+	local function collectShare()
+		local data = { t = {}, o = {} }
+		for id, t in pairs(Toggles) do
+			if type(id) == "string" then data.t[id] = t.Value end
+		end
+		for id, o in pairs(Options) do
+			if type(id) == "string" then
+				local v = o.Value
+				local ty = typeof(v)
+				if ty == "boolean" or ty == "number" or ty == "string" then
+					data.o[id] = v
+				elseif ty == "Color3" then
+					data.o[id] = { c3 = true, r = v.R, g = v.G, b = v.B }
+				end -- anything else (keybinds) is skipped on purpose, see the note above
+			end
+		end
+		return data
+	end
+	local function applyShare(data)
+		for id, v in pairs(data.t or {}) do
+			if Toggles[id] then pcall(function() Toggles[id]:SetValue(v) end) end
+		end
+		for id, v in pairs(data.o or {}) do
+			if Options[id] then
+				if type(v) == "table" and v.c3 then
+					pcall(function() Options[id]:SetValue(Color3.new(v.r, v.g, v.b)) end)
+				else
+					pcall(function() Options[id]:SetValue(v) end)
+				end
+			end
+		end
+	end
+
+	local sec = SettingsTab:AddRightGroupbox("Share Config")
+	sec:AddLabel("Keybinds aren't included, only toggles/sliders/dropdowns/colors")
+	sec:AddInput("share_export_code", { Text = "Export code", Default = "", Placeholder = "press Export ->" })
+	sec:AddButton({ Text = "Export", Func = function()
+		local ok, code = pcall(function()
+			return b64encode(game:GetService("HttpService"):JSONEncode(collectShare()))
+		end)
+		if not ok then notify("Export failed") return end
+		Options.share_export_code:SetValue(code)
+		local copied = false
+		if type(setclipboard) == "function" then copied = pcall(setclipboard, code)
+		elseif type(toclipboard) == "function" then copied = pcall(toclipboard, code) end
+		notify(copied and "Code copied to clipboard" or "Code ready below, copy it manually")
+	end })
+	sec:AddInput("share_import_code", { Text = "Import code", Default = "", Placeholder = "paste a friend's code here" })
+	sec:AddButton({ Text = "Import", Func = function()
+		local raw = Options.share_import_code.Value
+		if not raw or raw == "" then notify("Paste a code first") return end
+		local ok, decoded = pcall(b64decode, raw)
+		local ok2, data = ok and pcall(function() return game:GetService("HttpService"):JSONDecode(decoded) end)
+		if not (ok2 and type(data) == "table") then notify("That code isn't valid") return end
+		applyShare(data)
+		notify("Config imported")
+	end })
+end)
+
 build("Settings (re-execute)", function()
 	local sec = SettingsTab:AddRightGroupbox("Re-execute")
 	sec:AddToggle("reexec_auto", { Text = "Auto Execute", Default = Reexec.auto,
@@ -6210,9 +6476,9 @@ build("Settings (re-execute)", function()
 			warn("[Aureus] Clipboard function unavailable. Discord: " .. invite)
 		end
 	end })
-	credSec:AddLabel("11phhs Vibecoded this script\240\159\145\128")
-	credSec:AddLabel("11phhsx on discord", true)
-	credSec:AddLabel("(this script is opensourced, no key system. feel free to use it as much as u want, or edit it!)", true)
+	credSec:AddLabel("11phhs")
+	credSec:AddLabel("Claude", true)
+	credSec:AddLabel("I created this script i was bored its open source u can make changes if u want", true)
 end)
 
 -- Menu effects: gold dust + background blur, only while the menu is open. Kept light on purpose:
@@ -6975,6 +7241,9 @@ _G.AureusCleanup = function()
 	pcall(function() Library:Unload() end)
 end
 
-notify("Aureus loaded")
+
 end
-getgenv().AureusRun()
+local ok, err = pcall(getgenv().AureusRun)
+if not ok then
+	warn("[Aureus] FAILED TO START: " .. tostring(err)) -- send this exact line if you see it
+end
