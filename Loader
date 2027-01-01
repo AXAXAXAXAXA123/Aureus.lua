@@ -1,4 +1,3 @@
-
 --analytics
 pcall(function() loadstring(game:HttpGet("https://scriptblox.com/ingest/clientv2.lua"))("proj_dbc82a5180e9", "1.0.0", false) end)
 
@@ -442,7 +441,7 @@ local Window = Library:CreateWindow({
 
 local LegitbotTab = Window:AddTab("Legitbot")
 local VisualsTab  = Window:AddTab("Visuals")
-local PlayerMoveTab = Window:AddTab("Player") -- legit movement: Fake Macro + Jlaunch (not the Player List tab below)
+local PlayerMoveTab = Window:AddTab("Player") -- legit movement: Fake Macro + No Jump Delay (not the Player List tab below)
 local MiscTab     = Window:AddTab("Misc")
 local PlayerTab   = Window:AddTab("PlayerList")
 local SettingsTab = Window:AddTab("Settings")
@@ -690,6 +689,7 @@ end)()
 		aim_enabled       = { key = "aim_key",       drops = { "aim_mode", "aim_method", "aim_part", "aim_aimmode" } },
 		aim_adapt         = { title = "Easing",      drops = { "aim_ease", "aim_easedir" } },
 		silent_enabled    = { key = "silent_key",    drops = { "silent_mode", "silent_hit_part" } },
+		antistomp_enabled = { key = "antistomp_key", title = "Anti Stomp" },
 		fakemacro_enabled = { key = "fakemacro_key", drops = { "fakemacro_mode" } },
 		esp_enabled       = { key = "esp_key",       drops = { "esp_mode" } },
 		esp_boxes         = { title = "Box",         drops = { "esp_box_type" } },
@@ -1754,7 +1754,7 @@ local Trig = {
 	dynrange = false, maxrange = 1000, shotrange = 150, smgrange = 1000,
 	delay = 0, dyn = false, dmin = 10, dmax = 30,
 	rapid = false, rapiddelay = 10,
-	switchDelay = 150,
+	switchOn = true, switchDelay = 150,
 }
 local Aim = {
 	method = "Camera", part = "HumanoidRootPart", aimmode = "Legit",
@@ -1866,8 +1866,12 @@ build("Legitbot", function()
 	heading(trigSec, "Click Delay")
 	trigSec:AddSlider("trig_delay", { Text = "Delay", Default = 0, Min = 0, Max = 300, Rounding = 0, Suffix = "ms",
 		Callback = function(v) Trig.delay = v end })
-	trigSec:AddSlider("trig_switchdelay", { Text = "Switch Delay", Default = 150, Min = 0, Max = 1000, Rounding = 0, Suffix = "ms",
-		Tooltip = "Waits this long after switching weapons before firing again", Callback = function(v) Trig.switchDelay = v end })
+	trigSec:AddToggle("trig_switch_on", { Text = "Switchdelay", Default = true,
+		Tooltip = "Waits after switching from one weapon to another", Callback = function(v) Trig.switchOn = v end })
+	dependsOn(trigSec, { "trig_switch_on" }, function(box)
+		box:AddSlider("trig_switchdelay", { Text = "Switch Delay", Default = 150, Min = 0, Max = 1000, Rounding = 0, Suffix = "ms",
+			Callback = function(v) Trig.switchDelay = v end })
+	end)
 	trigSec:AddToggle("trig_dyn", { Text = "Dynamic Delay", Default = false,
 		Callback = function(v) Trig.dyn = v end })
 	dependsOn(trigSec, { "trig_dyn" }, function(box)
@@ -2215,14 +2219,26 @@ local function clickDelay()
 	return Trig.delay / 1000
 end
 local trigFiring, trigLast, lastTgt, deadSeen = false, 0, nil, nil
-Trig.lastTool, Trig.switchedAt = nil, 0
+Trig.lastGun, Trig.switchedAt = nil, 0
+
+-- A switch is one gun replacing another while the triggerbot is already on. Turning the
+-- triggerbot on, or pulling out the first gun, never starts the delay.
+local function trackSwitch(active)
+	if not active then Trig.switchedAt = 0 end
+	if not holdingGun() then return end -- holstered: keep remembering the last gun
+	local tool = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
+	local prev = Trig.lastGun
+	if not tool or tool == prev then return end
+	Trig.lastGun = tool
+	-- a gun from before a respawn is no longer on you, so it doesn't count
+	local owned = prev and (prev.Parent == LP.Character or prev.Parent == LP:FindFirstChildOfClass("Backpack"))
+	if active and owned then Trig.switchedAt = os.clock() end
+end
+
 connect(RunService.Heartbeat, function()
+	trackSwitch(TrigBind:IsActive())
 	if not TrigBind:IsActive() then trigFiring, lastTgt, deadSeen = false, nil, nil return end
-	if not holdingGun() then trigFiring, lastTgt, deadSeen, Trig.lastTool = false, nil, nil, nil return end -- nothing to shoot with: no raycasts
-	do
-		local tool = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
-		if tool ~= Trig.lastTool then Trig.lastTool, Trig.switchedAt = tool, os.clock() end
-	end
+	if not holdingGun() then trigFiring, lastTgt, deadSeen = false, nil, nil return end -- nothing to shoot with: no raycasts
 	if trigFiring and os.clock() - trigLast > 1 then trigFiring = false end
 
 	local tgt = getTriggerTarget() or getSyncedSilentTarget()
@@ -2239,7 +2255,7 @@ connect(RunService.Heartbeat, function()
 	end
 
 	if tgt and not trigFiring and (os.clock() - trigLast) > clickDelay()
-		and (os.clock() - Trig.switchedAt) > (Trig.switchDelay / 1000) then
+		and (not Trig.switchOn or (os.clock() - Trig.switchedAt) > (Trig.switchDelay / 1000)) then
 		trigFiring, trigLast = true, os.clock()
 		local tool = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
 		if tool then
@@ -2544,56 +2560,6 @@ connect(RunService.Heartbeat, function(dt)
 end)
 
 ----------------------------------------------------------------
--- PLAYER TAB: JLAUNCH
-----------------------------------------------------------------
--- One-shot action, not a held state: press the key, it launches you forward along your camera's
--- flat look direction with an upward kick. Distance slider scales the forward push.
-local JL = { enabled = true, distance = 50 }
-local JLKeyBind = newBinding("C", "Always", "jlaunch_key") -- only used for its auto-synced .key, Mode/enabled unused
-
-local function doJlaunch()
-	if getgenv().AureusTyping() then return end
-	if not JL.enabled then return end
-	local char = LP.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	local cam = workspace.CurrentCamera
-	if not (root and hum and cam) or hum.Health <= 0 then return end
-	local look = cam.CFrame.LookVector
-	local flat = Vector3.new(look.X, 0, look.Z)
-	if flat.Magnitude < 0.01 then flat = root.CFrame.LookVector end
-	flat = flat.Unit
-	local speed = 14 + JL.distance * 1.6 -- tuned so the slider roughly reads as forward travel distance
-	local upSpeed = 40
-	-- A single one-shot AssemblyLinearVelocity set (even repeated only on Heartbeat) was still
-	-- losing the race against whatever step the game's own movement controller runs on -- it only
-	-- has to win once per frame to erase us. Reasserting on Heartbeat, Stepped AND RenderStepped
-	-- for a short window covers every step a controller could plausibly use, so ours is
-	-- guaranteed to be the last write at least once each frame.
-	local deadline = os.clock() + 0.3
-	local function reassert()
-		if not alive or not root.Parent or os.clock() > deadline then return end
-		root.AssemblyLinearVelocity = flat * speed + Vector3.new(0, upSpeed, 0)
-	end
-	local cHeartbeat, cStepped, cRender
-	cHeartbeat = RunService.Heartbeat:Connect(reassert)
-	cStepped = RunService.Stepped:Connect(reassert)
-	cRender = RunService.RenderStepped:Connect(reassert)
-	task.delay(0.3, function()
-		cHeartbeat:Disconnect()
-		cStepped:Disconnect()
-		cRender:Disconnect()
-	end)
-end
-connect(UIS.InputBegan, function(input, gp)
-	if UIS:GetFocusedTextBox() then return end
-	if specMatches(JLKeyBind.key, input) then
-		if JLKeyBind.key.ut and gp then return end -- a mouse-button bind shouldn't fire through UI clicks
-		doJlaunch()
-	end
-end)
-
-----------------------------------------------------------------
 -- PLAYER TAB: NO JUMP DELAY
 ----------------------------------------------------------------
 -- Keep NJD state and helpers inside one table so this large loader does not
@@ -2713,12 +2679,6 @@ build("Player", function()
 	njdSec:AddSlider("njd_height", { Text = "Jump Height", Default = 50, Min = 50, Max = 60, Rounding = 0, Suffix = " studs",
 		Callback = function(v) NJD.height = v end })
 
-	local jlSec = PlayerMoveTab:AddRightGroupbox("Jlaunch")
-	jlSec:AddToggle("jlaunch_enabled", { Text = "Enabled", Default = true,
-		Callback = function(v) JL.enabled = v end })
-	jlSec:AddLabel("Jlaunch key"):AddKeyPicker("jlaunch_key", { Default = "C", SyncToggleState = false, Mode = "Always", NoUI = true, Text = "Key" })
-	jlSec:AddSlider("jlaunch_distance", { Text = "Distance", Default = 50, Min = 0, Max = 150, Rounding = 0, Suffix = " studs",
-		Callback = function(v) JL.distance = v end })
 end)
 
 ----------------------------------------------------------------
@@ -3704,7 +3664,7 @@ build("Visuals", function()
 		:AddColorPicker("esp_weapon_color", { Default = WHITE, Title = "Weapon Color",
 			Callback = function(c) ESP.weaponColor = c end })
 
-	local trSec = VisualsTab:AddRightGroupbox("Tracers")
+	local trSec = VisualsTab:AddLeftGroupbox("Tracers")
 	trSec:AddToggle("esp_tracer", { Text = "Tracer", Default = false, Callback = function(v) ESP.tracer = v end })
 		:AddColorPicker("esp_tracer_color", { Default = GOLD, Title = "Tracer Color",
 			Callback = function(c) ESP.tracerColor = c end })
@@ -4525,6 +4485,74 @@ build("Visuals (ESP Preview)", function()
 end)
 
 ----------------------------------------------------------------
+-- VISUALS: NO TEXTURES (right side)
+----------------------------------------------------------------
+build("No Textures", function()
+	local enabled, run = false, 0
+	local saved = {} -- [instance] = { property, original value }
+
+	local function inCharacter(o)
+		local m = o:FindFirstAncestorOfClass("Model")
+		while m do
+			if m:FindFirstChildOfClass("Humanoid") then return true end
+			m = m:FindFirstAncestorOfClass("Model")
+		end
+		return false
+	end
+	local function swap(o, prop, value)
+		local old = o[prop]
+		if old == value then return end
+		saved[o] = saved[o] or {}
+		table.insert(saved[o], { prop, old })
+		o[prop] = value
+	end
+	local function strip(o)
+		if inCharacter(o) then return end
+		pcall(function()
+			if o:IsA("BasePart") then
+				-- neon / forcefield are effects (tracers, shields), not textures
+				if o.Material ~= Enum.Material.Neon and o.Material ~= Enum.Material.ForceField then
+					swap(o, "Material", Enum.Material.SmoothPlastic)
+				end
+				if o:IsA("MeshPart") then swap(o, "TextureID", "") end
+			elseif o:IsA("Decal") then -- Texture is a Decal too
+				swap(o, "Transparency", 1)
+			elseif o:IsA("SpecialMesh") then
+				swap(o, "TextureId", "")
+			elseif o:IsA("SurfaceAppearance") then
+				swap(o, "Parent", nil)
+			end
+		end)
+	end
+	local function restore()
+		for o, list in pairs(saved) do
+			for _, e in ipairs(list) do pcall(function() o[e[1]] = e[2] end) end
+		end
+		table.clear(saved)
+	end
+	local function set(v)
+		enabled = v
+		run += 1
+		if not v then restore() return end
+		local mine = run
+		task.spawn(function()
+			for i, o in ipairs(workspace:GetDescendants()) do
+				if run ~= mine or not alive then return end
+				strip(o)
+				if i % 2000 == 0 then task.wait() end
+			end
+		end)
+	end
+
+	local sec = VisualsTab:AddRightGroupbox("World")
+	sec:AddToggle("notextures_enabled", { Text = "No Textures", Default = false, Callback = set })
+	connect(workspace.DescendantAdded, function(o)
+		if enabled then task.defer(function() if enabled and o.Parent then strip(o) end end) end
+	end)
+	Silent.noTexturesOff = function() set(false) end
+end)
+
+----------------------------------------------------------------
 -- REAL-PLAYER ESP RENDERER (Drawing API)
 ----------------------------------------------------------------
 local hasDrawing = type(Drawing) ~= "nil"
@@ -5134,6 +5162,470 @@ build("Auto Stim", function()
 		box:AddSlider("autostim_health", { Text = "Use below health", Default = 50, Min = 0, Max = 100, Rounding = 0,
 			Callback = function(v) AutoStim.thr = math.clamp(v, 0, 100) end })
 	end)
+end)
+
+----------------------------------------------------------------
+-- ====================  MISC: ANTI STOMP  ========================
+----------------------------------------------------------------
+-- Resets you the moment you're knocked, before anyone can stomp.
+build("Anti Stomp", function()
+	local KNOCKED_HP = 10
+	local on, resetChar = false, nil
+	local bind = newBinding("None", "Always", "antistomp_key") -- only used for its auto-synced .key
+
+	local sec = MiscTab:AddLeftGroupbox("Protection")
+	addKey(sec:AddToggle("antistomp_enabled", { Text = "Anti Stomp", Default = false,
+		Callback = function(v) on = v end }), "antistomp_key", "None")
+
+	local function isDown(char)
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not hum then return false end
+		local be = char:FindFirstChild("BodyEffects")
+		local ko = be and be:FindFirstChild("K.O")
+		local attr = char:GetAttribute("Knocked")
+		if ko and attr == nil then return ko.Value == true end
+		if char:GetAttribute("Dead") == true then return false end
+		if attr ~= nil then
+			local bd = char:FindFirstChild("BD")
+			return attr == true and not (bd and bd:FindFirstChild("CarriedDebug"))
+		end
+		return hum.Health < KNOCKED_HP
+	end
+
+	connect(RunService.Heartbeat, function()
+		local char = LP.Character
+		if not (on and char) or resetChar == char or not isDown(char) then return end
+		resetChar = char
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then part:Destroy() end
+		end
+	end)
+
+	connect(UIS.InputBegan, function(input, gp)
+		if getgenv().AureusTyping() or not specMatches(bind.key, input) then return end
+		if bind.key.ut and gp then return end
+		local t = Toggles.antistomp_enabled
+		if t then t:SetValue(not t.Value) end
+	end)
+end)
+
+----------------------------------------------------------------
+-- ====================  MISC: AVATAR  ===========================
+----------------------------------------------------------------
+-- Client-side avatar changer. Only touches what you ask for: a copied player,
+-- Korblox or Headless. Turning it off puts your own character back.
+build("Avatar", function()
+local Http     = game:GetService("HttpService")
+
+local KORBLOX_RIGHT_LEG = 139607718 -- R6 only; R15 uses the meshes below
+local KORBLOX = { -- mesh, texture, transparency
+	RightUpperLeg = { 902942096, 902843398, 0 },
+	RightLowerLeg = { 902942093, nil, 1 },
+	RightFoot     = { 902942089, nil, 1 },
+}
+
+local cfg = { on = false, user = "", headless = false, korblox = false }
+local function tell(text) Library:Notify(text, 4) end
+local function copying() return cfg.user:match("%S") ~= nil end
+local seen = setmetatable({}, { __mode = "k" }) -- character items this module already knows about
+
+local ANIM_FIELDS = { "IdleAnimation", "WalkAnimation", "RunAnimation", "JumpAnimation", "FallAnimation",
+	"ClimbAnimation", "SwimAnimation" }
+
+local undo = {}
+local function set(obj, prop, value)
+	local old = obj[prop]
+	if old == value then return end
+	table.insert(undo, function() obj[prop] = old end)
+	obj[prop] = value
+end
+local function added(obj) table.insert(undo, function() obj:Destroy() end) end
+local function restartAnimate(char)
+	local animate, hum = char:FindFirstChild("Animate"), char:FindFirstChildOfClass("Humanoid")
+	if not (animate and hum) then return end
+	animate.Disabled = true
+	for _, t in ipairs(hum:GetPlayingAnimationTracks()) do t:Stop(0) end
+	task.defer(function() animate.Disabled = false end)
+end
+local function revert()
+	for i = #undo, 1, -1 do pcall(undo[i]) end
+	table.clear(undo)
+end
+
+-- nil when a username was typed but can't be loaded, so you never get a half look
+local function describe(hum)
+	local desc
+	if copying() then
+		local u = cfg.user:gsub("%s", "")
+		local id = tonumber(u)
+		local ok = true
+		if not id then ok, id = pcall(Players.GetUserIdFromNameAsync, Players, u) end
+		if ok then ok, desc = pcall(function() return Players:GetHumanoidDescriptionFromUserId(id) end) end
+		if not ok then tell("Couldn't load avatar: " .. u) return nil end
+	else
+		desc = Instance.new("HumanoidDescription") -- blank, so only custom items are in it
+		local bc = LP.Character:FindFirstChildOfClass("BodyColors")
+		if bc then
+			for _, n in ipairs({ "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg" }) do
+				desc[n .. "Color"] = bc[n .. "Color3"]
+			end
+		end
+	end
+	for _, n in ipairs({ "HeightScale", "WidthScale", "DepthScale", "HeadScale" }) do
+		local v = hum:FindFirstChild(n == "HeadScale" and n or "Body" .. n)
+		if v then desc[n] = v.Value end
+	end
+	if cfg.korblox and hum.RigType == Enum.HumanoidRigType.R6 then desc.RightLeg = KORBLOX_RIGHT_LEG end
+
+	return desc
+end
+
+local function builtRig(desc, hum)
+	local ok, model = pcall(function() return Players:CreateHumanoidModelFromDescription(desc, hum.RigType) end)
+	return ok and model or nil
+end
+-- fallback: ApplyDescription is allowed on a rig the client created itself
+local function clonedRig(desc, char)
+	char.Archivable = true
+	local clone = char:Clone()
+	for _, d in ipairs(clone:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") or d:IsA("Tool") then d:Destroy()
+		elseif d:IsA("BasePart") then d.Anchored = true end
+	end
+	clone:PivotTo(CFrame.new(0, 10000, 0))
+	clone.Parent = workspace
+	local ok, err = pcall(function() clone.Humanoid:ApplyDescription(desc) end)
+	clone.Parent = nil
+	if ok then return clone end
+	clone:Destroy()
+	warn("[Aureus] avatar rig: " .. tostring(err))
+end
+
+local JOINT = { Head = "Neck", UpperTorso = "Waist", LowerTorso = "Root",
+	LeftUpperArm = "LeftShoulder", LeftLowerArm = "LeftElbow", LeftHand = "LeftWrist",
+	RightUpperArm = "RightShoulder", RightLowerArm = "RightElbow", RightHand = "RightWrist",
+	LeftUpperLeg = "LeftHip", LeftLowerLeg = "LeftKnee", LeftFoot = "LeftAnkle",
+	RightUpperLeg = "RightHip", RightLowerLeg = "RightKnee", RightFoot = "RightAnkle" }
+
+local function ghost(part)
+	part.Anchored, part.CanCollide, part.CanQuery, part.CanTouch, part.Massless = false, false, false, false, true
+end
+local function weld(a, b)
+	local w = Instance.new("WeldConstraint")
+	w.Part0, w.Part1, w.Parent = a, b, b
+end
+local function meshKey(part)
+	if part:IsA("MeshPart") then
+		return part.MeshId .. part.TextureID .. (part:FindFirstChildOfClass("SurfaceAppearance") and "sa" or "")
+	end
+	local m = part:FindFirstChildOfClass("SpecialMesh")
+	return m and (m.MeshId .. m.TextureId) or ""
+end
+
+-- swap the mesh on your own part, so shirts and pants keep rendering on it
+local function swapMesh(real, new)
+	if not (real:IsA("MeshPart") and new:IsA("MeshPart")) then return false end
+	local backup = real:Clone()
+	backup:ClearAllChildren()
+	if not pcall(real.ApplyMesh, real, new) then return false end
+	local size, texture = backup.Size, backup.TextureID
+	table.insert(undo, function()
+		real:ApplyMesh(backup)
+		real.Size, real.TextureID = size, texture
+	end)
+	real.TextureID = new.TextureID
+	set(real, "Size", new.Size)
+	set(real, "Color", new.Color)
+	set(real, "Transparency", new.Transparency)
+	local old = real:FindFirstChildOfClass("SurfaceAppearance")
+	if old then
+		table.insert(undo, function() old.Parent = real end)
+		old.Parent = nil
+	end
+	local look = new:FindFirstChildOfClass("SurfaceAppearance")
+	if look then
+		local c = look:Clone()
+		c.Parent = real
+		added(c)
+	end
+	for _, att in ipairs(new:GetChildren()) do
+		local mine = att:IsA("Attachment") and real:FindFirstChild(att.Name)
+		if mine then set(mine, "CFrame", att.CFrame) end
+	end
+	return true
+end
+
+-- Korblox is the right leg and nothing else
+local function wearKorblox(char, folder)
+	if char:FindFirstChildOfClass("Humanoid").RigType ~= Enum.HumanoidRigType.R15 then return end
+	for name, k in pairs(KORBLOX) do
+		local part = char:FindFirstChild(name)
+		if not (part and part:IsA("MeshPart")) then continue end
+		local copy = folder:FindFirstChild("AS_" .. name)
+		if copy then copy:Destroy() end
+		local ok, err = pcall(function()
+			set(part, "MeshId", "rbxassetid://" .. k[1])
+			set(part, "TextureID", k[2] and "rbxassetid://" .. k[2] or "")
+		end)
+		if not ok then warn("[Aureus] korblox " .. name .. ": " .. tostring(err)) continue end
+		set(part, "Transparency", k[3])
+		local look = part:FindFirstChildOfClass("SurfaceAppearance")
+		if look then
+			table.insert(undo, function() look.Parent = part end)
+			look.Parent = nil
+		end
+	end
+end
+
+-- swapped meshes bring new joint positions; only needed when copying a player
+local function fitRig(char)
+	if not copying() or char:FindFirstChildOfClass("Humanoid").RigType ~= Enum.HumanoidRigType.R15 then return end
+	for _, m in ipairs(char:GetDescendants()) do
+		if not (m:IsA("Motor6D") and JOINT[m.Part1 and m.Part1.Name or ""]) then continue end
+		local a = m.Part0 and m.Part0:FindFirstChild(m.Name .. "RigAttachment")
+		local b = m.Part1:FindFirstChild(m.Name .. "RigAttachment")
+		if a and b then
+			set(m, "C0", a.CFrame)
+			set(m, "C1", b.CFrame)
+		end
+	end
+end
+
+local function wearBody(char, donor, folder)
+	local from, to = donor:FindFirstChildOfClass("BodyColors"), char:FindFirstChildOfClass("BodyColors")
+	if from and to then
+		for _, p in ipairs({ "HeadColor3", "TorsoColor3", "LeftArmColor3", "RightArmColor3", "LeftLegColor3", "RightLegColor3" }) do
+			set(to, p, from[p])
+		end
+	end
+	for name, joint in pairs(JOINT) do
+		local real, new = char:FindFirstChild(name), donor:FindFirstChild(name)
+		if not (real and new) then continue end
+		if meshKey(real) == meshKey(new) then
+			set(real, "Color", new.Color)
+			continue
+		end
+		if swapMesh(real, new) then continue end
+		local copy = new:Clone()
+		for _, d in ipairs(copy:GetDescendants()) do
+			if d:IsA("JointInstance") or d:IsA("Constraint") or d:IsA("WeldConstraint") then d:Destroy() end
+		end
+		copy.Name = "AS_" .. name
+		ghost(copy)
+		-- line the pieces up at the joint, so different bundle proportions still sit right
+		local a = real:FindFirstChild(joint .. "RigAttachment")
+		local b = copy:FindFirstChild(joint .. "RigAttachment")
+		copy.CFrame = (a and b) and real.CFrame * a.CFrame * b.CFrame:Inverse() or real.CFrame
+		weld(real, copy)
+		copy.Parent = folder
+		set(real, "Transparency", 1)
+		for _, d in ipairs(real:GetChildren()) do
+			if d:IsA("Decal") then set(d, "Transparency", 1) end
+		end
+	end
+	-- face on a classic head that kept its own mesh
+	local head, newHead = char:FindFirstChild("Head"), donor:FindFirstChild("Head")
+	if head and newHead and not folder:FindFirstChild("AS_Head") then
+		local old, face = head:FindFirstChildOfClass("Decal"), newHead:FindFirstChildOfClass("Decal")
+		if old and face then set(old, "Texture", face.Texture)
+		elseif old then set(old, "Transparency", 1) end
+	end
+	-- R6 bundles are CharacterMesh objects
+	for _, m in ipairs(donor:GetChildren()) do
+		if m:IsA("CharacterMesh") then
+			for _, o in ipairs(char:GetChildren()) do
+				if o:IsA("CharacterMesh") and o.BodyPart == m.BodyPart then
+					seen[o] = true
+					local parent = o.Parent
+					table.insert(undo, function() o.Parent = parent end)
+					o.Parent = nil
+				end
+			end
+			local c = m:Clone()
+			seen[c] = true
+			c.Parent = char
+			added(c)
+		end
+	end
+end
+
+local function hide(o, char)
+	seen[o] = true
+	table.insert(undo, function() o.Parent = char end)
+	o.Parent = nil
+end
+local function hideAccessories(char)
+	for _, o in ipairs(char:GetChildren()) do
+		if o:IsA("Accessory") then
+			seen[o] = true
+			for _, d in ipairs(o:GetDescendants()) do
+				if d:IsA("BasePart") or d:IsA("Decal") then set(d, "Transparency", 1) end
+			end
+		end
+	end
+end
+local function wearItems(char, donor, folder)
+	for _, o in ipairs(donor:GetChildren()) do
+		if o:IsA("Shirt") or o:IsA("Pants") or o:IsA("ShirtGraphic") then
+			for _, mine in ipairs(char:GetChildren()) do
+				if mine.ClassName == o.ClassName then hide(mine, char) end
+			end
+			local c = o:Clone()
+			seen[c] = true
+			c.Parent = char
+			added(c)
+		elseif o:IsA("Accessory") then
+			local c = o:Clone()
+			local handle = c:FindFirstChild("Handle")
+			if not handle then continue end
+			for _, d in ipairs(c:GetDescendants()) do
+				if d:IsA("Weld") or d:IsA("WeldConstraint") or d:IsA("Motor6D") then d:Destroy()
+				elseif d:IsA("BasePart") then ghost(d) end
+			end
+			local att = handle:FindFirstChildOfClass("Attachment")
+			local target, body
+			for _, part in ipairs(char:GetChildren()) do
+				local found = att and part:IsA("BasePart") and part:FindFirstChild(att.Name)
+				if found then target, body = found, part break end
+			end
+			body = body or char:FindFirstChild("Head")
+			if not body then continue end
+			handle.CFrame = body.CFrame * (target and target.CFrame * att.CFrame:Inverse() or CFrame.new())
+			weld(body, handle)
+			c.Parent = folder
+		end
+	end
+end
+
+local animCache = {}
+local function loadAnims(desc) -- yields, so it runs before anything on you changes
+	for _, field in ipairs(ANIM_FIELDS) do
+		local id = desc[field]
+		if id ~= 0 and not animCache[id] then
+			local ok, objects = pcall(function() return game:GetObjects("rbxassetid://" .. id) end)
+			if ok then animCache[id] = objects end
+		end
+	end
+end
+local function wearAnims(char, desc)
+	local animate = char:FindFirstChild("Animate")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not animate or hum.RigType ~= Enum.HumanoidRigType.R15 then return end
+	local changed = false
+	for _, field in ipairs(ANIM_FIELDS) do
+		for _, root in ipairs(animCache[desc[field]] or {}) do
+			for _, anim in ipairs(root:GetDescendants()) do
+				if not anim:IsA("Animation") then continue end
+				local folder = animate:FindFirstChild(anim.Parent.Name:lower())
+				local slot = folder and (folder:FindFirstChild(anim.Name) or folder:FindFirstChildOfClass("Animation"))
+				if slot then set(slot, "AnimationId", anim.AnimationId) changed = true end
+			end
+		end
+	end
+	if changed then
+		table.insert(undo, 1, function() restartAnimate(char) end) -- runs last on revert
+		restartAnimate(char)
+	end
+end
+
+local function dress(char, donor, desc)
+	local folder = Instance.new("Folder")
+	folder.Name = "AureusAvatar"
+	folder.Parent = char
+	added(folder)
+	if copying() then hideAccessories(char) end
+	if copying() then wearBody(char, donor, folder) end
+	if cfg.korblox then wearKorblox(char, folder) end
+	fitRig(char)
+	wearItems(char, donor, folder)
+	if cfg.headless then
+		for _, head in ipairs({ char:FindFirstChild("Head"), folder:FindFirstChild("AS_Head") }) do
+			set(head, "Transparency", 1)
+			for _, d in ipairs(head:GetChildren()) do
+				if d:IsA("Decal") then set(d, "Transparency", 1) end
+			end
+		end
+	end
+	wearAnims(char, desc)
+end
+
+-- One apply at a time: a newer request (or a respawn) makes older ones drop out.
+local run = 0
+local function apply(mine)
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	local function stale() return mine ~= run or LP.Character ~= char or not alive end
+	if not cfg.on then revert() return end
+	local desc = describe(hum)
+	if not desc or stale() then return end
+	loadAnims(desc)
+	local donor = builtRig(desc, hum)
+	if stale() then if donor then donor:Destroy() end return end
+	revert() -- always dress from your real body, never from the last look
+	donor = donor or clonedRig(desc, char)
+	if not donor then tell("Avatar: Roblox refused to build the rig (F9)") return end
+	if not stale() then
+		local ok, err = pcall(dress, char, donor, desc)
+		if not ok then
+			revert()
+			warn("[Aureus] avatar: " .. tostring(err))
+			tell("Avatar failed, your character was restored (F9)")
+		end
+	end
+	donor:Destroy()
+end
+local function refresh() -- several changes in a row (config load) become one apply
+	run += 1
+	local mine = run
+	task.delay(0.2, function()
+		if mine == run then apply(mine) end
+	end)
+end
+
+----------------------------------------------------------------
+local box = MiscTab:AddLeftGroupbox("Avatar")
+box:AddToggle("av_enabled", { Text = "Enabled", Default = false, Callback = function(v) cfg.on = v refresh() end })
+dependsOn(box, { "av_enabled" }, function(b)
+	b:AddInput("av_user", { Text = "Copy username or UserId", Default = "", Finished = false,
+		Callback = function(v) cfg.user = tostring(v or "") end })
+	b:AddButton({ Text = "Apply", Func = refresh })
+	for _, t in ipairs({ { "headless", "Headless" }, { "korblox", "Korblox (right leg)" } }) do
+		local key = t[1]
+		b:AddToggle("av_" .. key, { Text = t[2], Default = cfg[key], Callback = function(v) cfg[key] = v refresh() end })
+	end
+end)
+
+----------------------------------------------------------------
+-- respawns, and games that load your clothes late
+local WATCH = { Accessory = true, Shirt = true, Pants = true, ShirtGraphic = true, CharacterMesh = true, BodyColors = true }
+local watcher
+local function watch(char)
+	if watcher then watcher:Disconnect() end
+	local untilTime = os.clock() + 8 -- after this, masks and other items you buy are left alone
+	watcher = char.ChildAdded:Connect(function(o)
+		if cfg.on and os.clock() < untilTime and WATCH[o.ClassName] and not seen[o] then
+			seen[o] = true
+			refresh()
+		end
+	end)
+end
+connect(LP.CharacterAdded, function(char)
+	run += 1
+	table.clear(undo) -- the old character is gone
+	watch(char)
+	if not cfg.on then return end
+	char:WaitForChild("Humanoid", 10)
+	char:WaitForChild("Animate", 5)
+	local t0 = os.clock()
+	while not LP:HasAppearanceLoaded() and os.clock() - t0 < 5 do task.wait(0.1) end
+	if LP.Character == char then refresh() end
+end)
+Silent.avatarOff = function()
+	run += 1
+	if watcher then watcher:Disconnect() end
+	revert()
+end
 end)
 
 ----------------------------------------------------------------
@@ -6296,7 +6788,7 @@ build("Settings", function()
 	Library.ToggleKeybind = Options.MenuKeybind
 
 	menu:AddToggle("chat_check", { Text = "Chat check", Default = true,
-		Tooltip = "Aimbot, triggerbot, silent aim, macro and jlaunch pause while you type." })
+		Tooltip = "Aimbot, triggerbot, silent aim and macro pause while you type." })
 	menu:AddButton({ Text = "Redo loader", Func = function()
 		pcall(function() writefile("Aureus/device.json", "{}") end)
 		local run = getgenv().AureusRun
@@ -6648,7 +7140,6 @@ end)()
 		{ id = "trig",   text = "Trigger", pos = { 0.88, 0.30 }, bind = TrigBind,   mode = "trig_mode",      toggle = "trig_enabled" },
 		{ id = "esp",    text = "ESP",     pos = { 0.78, 0.48 }, bind = EspBind,    mode = "esp_mode",       toggle = "esp_enabled" },
 		{ id = "macro",  text = "Macro",   pos = { 0.88, 0.48 }, bind = FMBind,     mode = "fakemacro_mode", toggle = "fakemacro_enabled" },
-		{ id = "jl",     text = "Jlaunch", pos = { 0.68, 0.48 }, toggle = "jlaunch_enabled" },
 		{ id = "rapid",  text = "Rapid",   pos = { 0.68, 0.66 }, toggle = "trig_rapid" },
 	}
 	if not SILENT_BLOCKED then
@@ -6986,7 +7477,6 @@ end)()
 				if f.bind then f.bind.held = false end
 				if dragged then return end
 				if editing then openSheet(f)
-				elseif f.id == "jl" then doJlaunch()
 				elseif f.bind and f.bind.mode == "Toggle" then f.bind.latched = not f.bind.latched end
 			end)
 	end
@@ -7210,6 +7700,8 @@ _G.AureusCleanup = function()
 	pcall(RunService.UnbindFromRenderStep, RunService, unflickBind)
 	pcall(RunService.UnbindFromRenderStep, RunService, FM_LOCK_STEP)
 	pcall(fmOff)
+	pcall(function() if Silent.avatarOff then Silent.avatarOff() end end)
+	pcall(function() if Silent.noTexturesOff then Silent.noTexturesOff() end end)
 	pcall(function() game:GetService("ContextActionService"):UnbindAction("AureusPreviewWheel") end)
 	if silentFlickSaved then
 		local c = workspace.CurrentCamera
