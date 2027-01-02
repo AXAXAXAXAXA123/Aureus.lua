@@ -2158,6 +2158,9 @@ local function trigFFBlocked(p)
 	end
 	return os.clock() - s.goneAt < Trig.ffDelay / 1000
 end
+-- kept on Trig: the main chunk is close to Lua's local limit
+Trig.params = RaycastParams.new()
+Trig.params.FilterType = Enum.RaycastFilterType.Exclude
 local function getTriggerTarget()
 	local localChar = LP.Character
 	local localRoot = localChar and localChar:FindFirstChild("HumanoidRootPart")
@@ -2168,9 +2171,10 @@ local function getTriggerTarget()
 	local unitRay = cam:ScreenPointToRay(mouse.X, mouse.Y)
 	local dir = unitRay.Direction * range
 	local origin = unitRay.Origin
+	Trig.params.FilterDescendantsInstances = { localChar, workspace:FindFirstChild("Ignored") }
 
 	for _ = 1, 5 do
-		local result = workspace:Raycast(origin, dir, rayParams)
+		local result = workspace:Raycast(origin, dir, Trig.params)
 		if not result then break end
 		local p = playerFromPart(result.Instance)
 		if p and not plAllowed(p, "trig") then p = nil end -- blacklisted / not whitelisted: shoot through them
@@ -2218,7 +2222,7 @@ local function clickDelay()
 	end
 	return Trig.delay / 1000
 end
-local trigFiring, trigLast, lastTgt, deadSeen = false, 0, nil, nil
+local trigLast, trigWait, lastTgt, deadSeen = 0, 0, nil, nil
 Trig.lastGun, Trig.switchedAt = nil, 0
 
 -- A switch is one gun replacing another while the triggerbot is already on. Turning the
@@ -2235,11 +2239,10 @@ local function trackSwitch(active)
 	if active and owned then Trig.switchedAt = os.clock() end
 end
 
-connect(RunService.Heartbeat, function()
-	trackSwitch(TrigBind:IsActive())
-	if not TrigBind:IsActive() then trigFiring, lastTgt, deadSeen = false, nil, nil return end
-	if not holdingGun() then trigFiring, lastTgt, deadSeen = false, nil, nil return end -- nothing to shoot with: no raycasts
-	if trigFiring and os.clock() - trigLast > 1 then trigFiring = false end
+connect(RunService.RenderStepped, function()
+	local active = TrigBind:IsActive()
+	trackSwitch(active)
+	if not active or not holdingGun() then lastTgt, deadSeen = nil, nil return end -- nothing to do: no raycasts
 
 	local tgt = getTriggerTarget() or getSyncedSilentTarget()
 	if tgt then
@@ -2253,21 +2256,15 @@ connect(RunService.Heartbeat, function()
 			lastTgt, deadSeen = nil, nil
 		end
 	end
+	if not tgt then return end
 
-	if tgt and not trigFiring and (os.clock() - trigLast) > clickDelay()
-		and (not Trig.switchOn or (os.clock() - Trig.switchedAt) > (Trig.switchDelay / 1000)) then
-		trigFiring, trigLast = true, os.clock()
-		local tool = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
-		if tool then
-			task.spawn(function()
-				pcall(function() tool:Activate() end)
-				task.wait(math.max(clickDelay(), 0.02))
-				trigFiring = false
-			end)
-		else
-			trigFiring = false
-		end
-	end
+	local now = os.clock()
+	if now - trigLast < trigWait then return end
+	if Trig.switchOn and now - Trig.switchedAt <= Trig.switchDelay / 1000 then return end
+	local tool = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
+	if not tool then return end
+	trigLast, trigWait = now, clickDelay()
+	task.spawn(pcall, tool.Activate, tool)
 end)
 
 ----------------------------------------------------------------
@@ -4241,6 +4238,7 @@ end)()
 		return c + 8
 	end
 
+	local previewAcc = 0
 	connect(RunService.RenderStepped, function(dt)
 		updateDock()
 		if rotating then
@@ -4258,6 +4256,11 @@ end)()
 		if not winOuter.Visible then rotating, drag, lastMouse = false, nil, nil return end
 		if not loadStarted then loadStarted = true; loadAvatar() end
 		if not ref then return end
+		if not (drag or rotating) then
+			previewAcc += dt
+			if previewAcc < 1 / 30 then return end
+			dt, previewAcc = previewAcc, 0
+		end
 		local W, H = overlay.AbsoluteSize.X, overlay.AbsoluteSize.Y
 		if W < 20 or H < 20 then return end
 
@@ -5584,12 +5587,21 @@ local function refresh() -- several changes in a row (config load) become one ap
 end
 
 ----------------------------------------------------------------
+local USER_FILE = "Aureus/avatar_user.txt"
+pcall(function() if isfile(USER_FILE) then cfg.user = readfile(USER_FILE) end end)
+local function remember()
+	pcall(function()
+		if not isfolder("Aureus") then makefolder("Aureus") end
+		writefile(USER_FILE, cfg.user)
+	end)
+end
+Silent.avatarRefresh = function() remember() refresh() end
 local box = MiscTab:AddLeftGroupbox("Avatar")
 box:AddToggle("av_enabled", { Text = "Enabled", Default = false, Callback = function(v) cfg.on = v refresh() end })
 dependsOn(box, { "av_enabled" }, function(b)
-	b:AddInput("av_user", { Text = "Copy username or UserId", Default = "", Finished = false,
+	b:AddInput("av_user", { Text = "Copy username or UserId", Default = cfg.user, Finished = false,
 		Callback = function(v) cfg.user = tostring(v or "") end })
-	b:AddButton({ Text = "Apply", Func = refresh })
+	b:AddButton({ Text = "Apply", Func = Silent.avatarRefresh })
 	for _, t in ipairs({ { "headless", "Headless" }, { "korblox", "Korblox (right leg)" } }) do
 		local key = t[1]
 		b:AddToggle("av_" .. key, { Text = t[2], Default = cfg[key], Callback = function(v) cfg[key] = v refresh() end })
@@ -6827,106 +6839,275 @@ build("Settings (configs)", function()
 	end
 	SaveManager:SetIgnoreIndexes(ignore)
 	SaveManager:SetFolder("Aureus")
-	SaveManager:BuildConfigSection(SettingsTab)
+	-- keep hold of the Configuration box the library creates, so Delete config can go in it
+	local addRight = SettingsTab.AddRightGroupbox
+	SettingsTab.AddRightGroupbox = function(self, ...)
+		Silent.cfgBox = addRight(self, ...)
+		return Silent.cfgBox
+	end
+	pcall(function() SaveManager:BuildConfigSection(SettingsTab) end)
+	SettingsTab.AddRightGroupbox = addRight
 end)
 
 ----------------------------------------------------------------
--- SHARE CODE: one text code that carries every Toggle/slider/dropdown/color, so a friend can
--- paste it and get your settings without needing your actual config file. Keybinds aren't
--- included -- LinoriaLib's own KeyPicker value shape isn't something this script controls, so
--- guessing at it risks corrupting someone's binds, and binds are usually personal anyway.
+-- CONFIGS: one format for saved files and share codes. Covers every toggle, slider, dropdown,
+-- input, colour and keybind, plus the UI look. Share codes only carry what differs from default.
 build("Settings (share config)", function()
+	local Http = game:GetService("HttpService")
+	local PREFIX = "AUR2:"
 	local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 	local function b64encode(data)
 		local out = {}
 		for i = 1, #data, 3 do
 			local a, b, c = data:byte(i, i + 2)
-			b, c = b or 0, c or 0
-			local n = a * 65536 + b * 256 + c
-			local chunk = {
-				B64:sub(math.floor(n / 262144) % 64 + 1, math.floor(n / 262144) % 64 + 1),
-				B64:sub(math.floor(n / 4096) % 64 + 1, math.floor(n / 4096) % 64 + 1),
-				i + 1 <= #data and B64:sub(math.floor(n / 64) % 64 + 1, math.floor(n / 64) % 64 + 1) or "=",
-				i + 2 <= #data and B64:sub(n % 64 + 1, n % 64 + 1) or "=",
-			}
-			out[#out + 1] = table.concat(chunk)
+			local n = a * 65536 + (b or 0) * 256 + (c or 0)
+			local function ch(shift) local k = math.floor(n / shift) % 64 + 1 return B64:sub(k, k) end
+			out[#out + 1] = ch(262144) .. ch(4096) .. (b and ch(64) or "=") .. (c and ch(1) or "=")
 		end
 		return table.concat(out)
 	end
-	local B64_REV = {}
-	for i = 1, 64 do B64_REV[B64:sub(i, i)] = i - 1 end
 	local function b64decode(str)
-		str = str:gsub("[^%w%+/=]", "")
-		local out = {}
-		for i = 1, #str, 4 do
-			local c1, c2, c3, c4 = str:sub(i, i), str:sub(i + 1, i + 1), str:sub(i + 2, i + 2), str:sub(i + 3, i + 3)
-			local n1, n2 = B64_REV[c1], B64_REV[c2]
-			if not n1 or not n2 then break end
-			local n3, n4 = B64_REV[c3], B64_REV[c4]
-			local n = n1 * 262144 + n2 * 4096 + (n3 or 0) * 64 + (n4 or 0)
-			out[#out + 1] = string.char(math.floor(n / 65536) % 256)
-			if n3 then out[#out + 1] = string.char(math.floor(n / 256) % 256) end
-			if n4 then out[#out + 1] = string.char(n % 256) end
+		local out, n, bits = {}, 0, 0
+		for c in str:gmatch("[%w%+/]") do
+			n = n * 64 + B64:find(c, 1, true) - 1
+			bits += 6
+			if bits >= 8 then
+				bits -= 8
+				out[#out + 1] = string.char(math.floor(n / 2 ^ bits))
+				n %= 2 ^ bits
+			end
 		end
 		return table.concat(out)
 	end
 
-	local function collectShare()
-		local data = { t = {}, o = {} }
-		for id, t in pairs(Toggles) do
-			if type(id) == "string" then data.t[id] = t.Value end
+	-- things that belong to this device or this server, never to a config
+	local function skip(id)
+		if type(id) ~= "string" then return true end
+		local l = id:lower()
+		return l:find("^pl_") or l:find("^reexec_") or l:find("^share_") or l:find("^savemanager")
+			or l:find("theme") or id == "device_mode"
+	end
+	local function read(o)
+		if o.Type == "KeyPicker" then return { k = o.Value, m = o.Mode } end
+		if o.Type == "ColorPicker" then return { c = o.Value:ToHex(), a = o.Transparency or 0 } end
+		if o.Type == "Dropdown" and o.Multi then
+			local list = {}
+			for name, on in pairs(o.Value or {}) do if on then list[#list + 1] = name end end
+			table.sort(list)
+			return list
 		end
-		for id, o in pairs(Options) do
-			if type(id) == "string" then
-				local v = o.Value
-				local ty = typeof(v)
-				if ty == "boolean" or ty == "number" or ty == "string" then
-					data.o[id] = v
-				elseif ty == "Color3" then
-					data.o[id] = { c3 = true, r = v.R, g = v.G, b = v.B }
-				end -- anything else (keybinds) is skipped on purpose, see the note above
-			end
+		if o.Value == nil then return false end
+		return o.Value
+	end
+	local function same(a, b)
+		if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+		for k, v in pairs(a) do if not same(v, b[k]) then return false end end
+		for k in pairs(b) do if a[k] == nil then return false end end
+		return true
+	end
+	local function write(o, v)
+		if same(read(o), v) then return end
+		if o.Type == "KeyPicker" then o:SetValue({ v.k, v.m })
+		elseif o.Type == "ColorPicker" then o:SetValueRGB(Color3.fromHex(v.c), v.a)
+		elseif o.Type == "Dropdown" and o.Multi then
+			local set = {}
+			for _, name in ipairs(v) do set[name] = true end
+			o:SetValue(set)
+		elseif o.Type == "Dropdown" then o:SetValue(v or nil)
+		else o:SetValue(v) end
+	end
+
+	local function uiLook()
+		local ui = { esp = { pos = table.clone(ESP.pos), detached = ESP.detached, h = ESP.detH,
+			at = ESP.detPos and { ESP.detPos.X, ESP.detPos.Y } or nil } }
+		local p = Window.Holder and Window.Holder.Position
+		if p then ui.menu = { p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset } end
+		if Silent.uiButtons then ui.buttons = Silent.uiButtons.get() end
+		return ui
+	end
+	local function applyLook(ui)
+		local e = ui.esp
+		if e then
+			for k, v in pairs(e.pos or {}) do ESP.pos[k] = v end
+			ESP.detached, ESP.detH = e.detached == true, e.h or ESP.detH
+			ESP.detPos = e.at and Vector2.new(e.at[1], e.at[2]) or nil
 		end
+		local m = ui.menu
+		if m and Window.Holder then Window.Holder.Position = UDim2.new(m[1], m[2], m[3], m[4]) end
+		if ui.buttons and Silent.uiButtons then Silent.uiButtons.set(ui.buttons) end
+	end
+
+	local function collect()
+		local data = { t = {}, o = {}, ui = uiLook() }
+		for id, t in pairs(Toggles) do if not skip(id) then data.t[id] = t.Value end end
+		for id, o in pairs(Options) do if not skip(id) then data.o[id] = read(o) end end
 		return data
 	end
-	local function applyShare(data)
+	local defaults
+	Silent.cfgDefaults = function() defaults = collect() end
+
+	-- configs saved before this format
+	local function upgrade(data)
+		if not data.objects then return data end
+		local out = { t = {}, o = {} }
+		for _, e in ipairs(data.objects) do
+			if e.type == "Toggle" then out.t[e.idx] = e.value
+			elseif e.type == "Slider" then out.o[e.idx] = tonumber(e.value)
+			elseif e.type == "KeyPicker" then out.o[e.idx] = { k = e.key, m = e.mode }
+			elseif e.type == "ColorPicker" then out.o[e.idx] = { c = e.value, a = e.transparency or 0 }
+			elseif e.type == "Input" then out.o[e.idx] = e.text
+			elseif type(e.value) == "table" then
+				local list = {}
+				for name, on in pairs(e.value) do if on then list[#list + 1] = name end end
+				out.o[e.idx] = list
+			else out.o[e.idx] = e.value end
+		end
+		return out
+	end
+	local function apply(data)
 		for id, v in pairs(data.t or {}) do
-			if Toggles[id] then pcall(function() Toggles[id]:SetValue(v) end) end
+			local t = Toggles[id]
+			if t and not skip(id) and t.Value ~= v then pcall(function() t:SetValue(v) end) end
 		end
 		for id, v in pairs(data.o or {}) do
-			if Options[id] then
-				if type(v) == "table" and v.c3 then
-					pcall(function() Options[id]:SetValue(Color3.new(v.r, v.g, v.b)) end)
-				else
-					pcall(function() Options[id]:SetValue(v) end)
-				end
+			local o = Options[id]
+			if o and not skip(id) then
+				local ok, err = pcall(write, o, v)
+				if not ok then warn("[Aureus] config " .. id .. ": " .. tostring(err)) end
 			end
 		end
+		-- stops the boot-time theme lock from painting over a loaded look
+		if data.o and data.o.AccentColor then Silent.customTheme = true end
+		if data.ui then pcall(applyLook, data.ui) end
+		if Silent.avatarRefresh then Silent.avatarRefresh() end
+	end
+
+	local function path(name) return SaveManager.Folder .. "/settings/" .. name .. ".json" end
+	local function readConfig(name)
+		local ok, data = pcall(function() return upgrade(Http:JSONDecode(readfile(path(name)))) end)
+		return ok and type(data) == "table" and data or nil
+	end
+	local listConfigs = SaveManager.RefreshConfigList
+	local function syncList()
+		local o = Options.share_config
+		if o then pcall(function() o:SetValues(listConfigs(SaveManager)) end) end
+	end
+	-- the Configuration box's own buttons call these, so they save and load the new format
+	SaveManager.RefreshConfigList = function(self)
+		task.defer(syncList)
+		return listConfigs(self)
+	end
+	SaveManager.Save = function(_, name)
+		if not name or name:gsub("%s", "") == "" then return false, "no config name" end
+		local ok, err = pcall(function() writefile(path(name), Http:JSONEncode(collect())) end)
+		task.defer(syncList)
+		return ok, err
+	end
+	SaveManager.Load = function(_, name)
+		local data = name and readConfig(name)
+		if not data then return false, "invalid config" end
+		apply(data)
+		return true
+	end
+
+	if Silent.cfgBox then
+		Silent.cfgBox:AddButton({ Text = "Delete config", DoubleClick = true, Func = function()
+			local o = Options.SaveManager_ConfigList
+			local name = o and o.Value
+			if not name or not isfile(path(name)) then notify("Pick a config first") return end
+			if not (delfile and pcall(delfile, path(name))) then notify("Couldn't delete " .. name) return end
+			pcall(function() -- don't leave autoload pointing at a file that's gone
+				local auto = SaveManager.Folder .. "/settings/autoload.txt"
+				if isfile(auto) and readfile(auto) == name then delfile(auto) end
+			end)
+			local names = listConfigs(SaveManager)
+			for _, id in ipairs({ "share_config", "SaveManager_ConfigList" }) do
+				local list = Options[id]
+				if list then pcall(function()
+					list:SetValues(names)
+					if list.Value == name then list:SetValue(nil) end
+				end) end
+			end
+			notify("Deleted " .. name)
+		end })
 	end
 
 	local sec = SettingsTab:AddRightGroupbox("Share Config")
-	sec:AddLabel("Keybinds aren't included, only toggles/sliders/dropdowns/colors")
-	sec:AddInput("share_export_code", { Text = "Export code", Default = "", Placeholder = "press Export ->" })
-	sec:AddButton({ Text = "Export", Func = function()
-		local ok, code = pcall(function()
-			return b64encode(game:GetService("HttpService"):JSONEncode(collectShare()))
-		end)
-		if not ok then notify("Export failed") return end
-		Options.share_export_code:SetValue(code)
-		local copied = false
-		if type(setclipboard) == "function" then copied = pcall(setclipboard, code)
-		elseif type(toclipboard) == "function" then copied = pcall(toclipboard, code) end
-		notify(copied and "Code copied to clipboard" or "Code ready below, copy it manually")
+	sec:AddDropdown("share_config", { Text = "", Compact = true, Values = listConfigs(SaveManager), AllowNull = true })
+	sec:AddButton({ Text = "Export config", Func = function()
+		local name = Options.share_config.Value
+		local data = name and readConfig(name)
+		if not data then notify("Pick a config first") return end
+		if defaults then
+			for _, k in ipairs({ "t", "o" }) do
+				for id, v in pairs(data[k] or {}) do
+					if same(v, defaults[k][id]) then data[k][id] = nil end
+				end
+			end
+		end
+		data.name = name
+		local code = PREFIX .. b64encode(Http:JSONEncode(data))
+		local copy = setclipboard or toclipboard or (type(Clipboard) == "table" and Clipboard.set)
+		if copy and pcall(copy, code) then
+			notify("Copied to clipboard")
+		else
+			Options.share_import_code:SetValue(code)
+			notify("No clipboard on this executor: copy it from the box")
+		end
 	end })
-	sec:AddInput("share_import_code", { Text = "Import code", Default = "", Placeholder = "paste a friend's code here" })
-	sec:AddButton({ Text = "Import", Func = function()
-		local raw = Options.share_import_code.Value
-		if not raw or raw == "" then notify("Paste a code first") return end
-		local ok, decoded = pcall(b64decode, raw)
-		local ok2, data = ok and pcall(function() return game:GetService("HttpService"):JSONDecode(decoded) end)
-		if not (ok2 and type(data) == "table") then notify("That code isn't valid") return end
-		applyShare(data)
-		notify("Config imported")
+	sec:AddInput("share_import_code", { Text = "", Default = "", Placeholder = "paste config here" })
+	-- Linoria scrolls an input to the cursor, which pushes a long code off screen and leaves the
+	-- box looking empty. Keep this one pinned to the start of the code, trimmed with "..."
+	local codeBox
+	for _, d in ipairs(sec.Container:GetDescendants()) do
+		if d:IsA("TextBox") then codeBox = d end
+	end
+	if codeBox then
+		local at, size = UDim2.fromOffset(0, 0), UDim2.fromScale(1, 1)
+		local function pin()
+			if codeBox.Position ~= at then codeBox.Position = at end
+			if codeBox.Size ~= size then codeBox.Size = size end
+		end
+		codeBox.TextXAlignment = Enum.TextXAlignment.Left
+		codeBox.TextTruncate = Enum.TextTruncate.AtEnd
+		codeBox.ClipsDescendants = true
+		connect(codeBox:GetPropertyChangedSignal("Position"), pin)
+		connect(codeBox:GetPropertyChangedSignal("Size"), pin)
+		pin()
+	end
+	sec:AddButton({ Text = "Import config", Func = function()
+		local raw = tostring(Options.share_import_code.Value or "")
+		if raw == "" and getclipboard then pcall(function() raw = getclipboard() end) end
+		raw = raw:gsub("%s", "")
+		if raw:sub(1, #PREFIX) ~= PREFIX then notify("That code isn't valid") return end
+		local ok, data = pcall(function() return Http:JSONDecode(b64decode(raw:sub(#PREFIX + 1))) end)
+		if not (ok and type(data) == "table" and data.t and data.o) then notify("Code is cut off or broken") return end
+		-- everything the code leaves out is a default
+		local full = { t = table.clone(defaults and defaults.t or {}), o = table.clone(defaults and defaults.o or {}), ui = data.ui }
+		for _, k in ipairs({ "t", "o" }) do
+			for id, v in pairs(data[k]) do full[k][id] = v end
+		end
+		apply(full)
+		-- same name as the sender's; numbered only if you already have a different one by that name
+		local base = tostring(data.name or ""):gsub('[\\/:%*%?"<>|%c]', ""):sub(1, 50):match("^%s*(.-)%s*$")
+		if base == "" then base = "imported" end
+		local name, n = base, 1
+		while isfile(path(name)) do
+			local mine = readConfig(name)
+			if mine and same(mine.t, full.t) and same(mine.o, full.o) then break end
+			n += 1
+			name = base .. " " .. n
+		end
+		local saved = SaveManager:Save(name)
+		if not saved then notify("Config loaded, but it couldn't be saved") return end
+		-- show it, already picked, in both config lists
+		local names = listConfigs(SaveManager)
+		for _, id in ipairs({ "share_config", "SaveManager_ConfigList" }) do
+			local o = Options[id]
+			if o then pcall(function() o:SetValues(names) o:SetValue(name) end) end
+		end
+		Options.share_import_code:SetValue("")
+		notify("Loaded and saved " .. name)
 	end })
 end)
 
@@ -7452,6 +7633,21 @@ end)()
 		Position = UDim2.fromScale(0.5, 0.57), Size = UDim2.fromScale(3, 3), ScaleType = Enum.ScaleType.Fit,
 		ZIndex = 201, Parent = menuBtn })
 
+	Silent.uiButtons = {
+		get = function() return { pos = positions, style = styles } end,
+		set = function(d)
+			positions, styles = d.pos or {}, d.style or {}
+			savePositions()
+			saveStyles()
+			for _, f in ipairs(FEATURES) do
+				local at = positions[f.id] or f.pos
+				if f.btn then f.btn.Position = UDim2.fromScale(at[1], at[2]) end
+			end
+			local at = positions.menu or { 0.08, 0.25 }
+			menuBtn.Position = UDim2.fromScale(at[1], at[2])
+		end,
+	}
+
 	-- Rapid: fires for as long as the button is held
 	local rapidHeld = false
 	local function rapidLoop()
@@ -7523,10 +7719,12 @@ end)()
 	end)
 end)()
 
+applyAureusTheme()
+pcall(function() if Silent.cfgDefaults then Silent.cfgDefaults() end end)
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 Library.UpdateDependencyBoxes = realUDB
 pcall(function() realUDB(Library) end)
-applyAureusTheme()
+if not Silent.customTheme then applyAureusTheme() end
 -- Re-check repeatedly over the first few seconds, not just once: whatever restores an old theme
 -- selection on top of ours (an autoloaded config, ThemeManager's own setup) isn't something we can
 -- verify the exact timing of from outside, so this keeps winning the race for as long as it takes
@@ -7534,7 +7732,7 @@ applyAureusTheme()
 task.spawn(function()
 	for _ = 1, 10 do
 		task.wait(0.5)
-		if not alive then return end
+		if not alive or Silent.customTheme then return end
 		if Library.AccentColor ~= GOLD then applyAureusTheme() end
 		-- Best-effort, selection only: if ThemeManager's own theme-picker dropdown exists, keep it
 		-- pointed at "Default" -- the entry SetDefaultTheme configured above.
